@@ -65,7 +65,7 @@ RUTA_FECHA_STATE = {}
 AJUSTAR_RUTA_STATE = {}
 WHATSAPP_TEL_STATE = {}
 
-DATA_DIR = "/data"
+DATA_DIR = os.getenv("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "usuarios.db")
 os.makedirs(DATA_DIR, exist_ok=True)
 
