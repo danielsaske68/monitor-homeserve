@@ -13,6 +13,53 @@ from main import (
 
 
 class AutoCaducidadTests(unittest.TestCase):
+    def test_login_no_confunde_url_original_con_sesion_sin_autenticar(self):
+        from main import HomeServe, LOGIN_URL
+
+        servicio = HomeServe()
+        servicio.session.get = Mock(return_value=Mock(status_code=200))
+        servicio.session.post = Mock(return_value=Mock(
+            status_code=200,
+            text="<html>Bienvenido</html>",
+            url=LOGIN_URL,
+        ))
+
+        self.assertTrue(servicio.login())
+
+    def test_postgres_connection_convierte_placeholders_sqlite(self):
+        from main import PostgresConnection
+
+        connection = Mock()
+        db = PostgresConnection(connection)
+        db.execute("SELECT sid FROM seguimiento WHERE sid=? AND estado=?", ("1", "318"))
+
+        connection.execute.assert_called_once_with(
+            "SELECT sid FROM seguimiento WHERE sid=%s AND estado=%s",
+            ("1", "318"),
+        )
+
+    def test_archivos_se_guardan_en_la_base_remota_si_supabase_esta_configurado(self):
+        from main import guardar_archivo, leer_archivo, listar_archivos
+
+        connection = Mock()
+        connection.__enter__ = Mock(return_value=connection)
+        connection.__exit__ = Mock(return_value=False)
+        cursor = Mock()
+        cursor.fetchone.return_value = {"contenido": b"contenido persistente"}
+        cursor.fetchall.return_value = [{"nombre": "servicios_123.txt"}]
+        connection.execute.return_value = cursor
+
+        with patch("main.SUPABASE_DB_URL", "postgresql://test"), \
+                patch("main.get_db", return_value=connection):
+            guardar_archivo("servicios_123.txt", b"contenido persistente")
+            contenido = leer_archivo("servicios_123.txt")
+            nombres = listar_archivos()
+
+        self.assertEqual(contenido, b"contenido persistente")
+        self.assertEqual(nombres, ["servicios_123.txt"])
+        self.assertEqual(connection.execute.call_count, 3)
+        connection.commit.assert_called_once()
+
     def test_homeserve_reintenta_la_consulta_si_la_sesion_ha_caducado(self):
         from main import ASIGNACION_URL, HomeServe, LOGIN_URL, PASSWORD, USUARIO
 
