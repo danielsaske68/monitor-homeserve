@@ -1350,7 +1350,14 @@ class HomeServe:
             "Accept-Language": "es-ES,es;q=0.9",
             "Connection": "keep-alive"
         })
-        retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504], raise_on_status=False)
+        retries = Retry(
+            total=1,
+            connect=1,
+            read=0,
+            status=0,
+            backoff_factor=0,
+            raise_on_status=False,
+        )
         adapter = HTTPAdapter(max_retries=retries)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
@@ -1396,22 +1403,26 @@ class HomeServe:
         return False
 
     def _get_con_relogin(self, url, timeout):
-        try:
-            response = self.session.get(url, timeout=timeout)
-            response.raise_for_status()
-            if not self._respuesta_requiere_login(response):
-                return response
-            raise RuntimeError("HomeServe devolvió el formulario de inicio de sesión")
-        except Exception as exc:
-            logger.warning("Error al consultar HomeServe; intentando renovar la sesión: %s", exc)
-            if not self.login():
-                raise RuntimeError("No se pudo renovar la sesión de HomeServe") from exc
+        response = self.session.get(url, timeout=timeout)
+        if getattr(response, "status_code", 200) in (401, 403):
+            return self._get_tras_login(url, timeout)
 
-            response = self.session.get(url, timeout=timeout)
-            response.raise_for_status()
-            if self._respuesta_requiere_login(response):
-                raise RuntimeError("HomeServe sigue solicitando iniciar sesión tras el reintento")
+        response.raise_for_status()
+        if not self._respuesta_requiere_login(response):
             return response
+
+        logger.warning("HomeServe devolvió el formulario de acceso; renovando la sesión")
+        return self._get_tras_login(url, timeout)
+
+    def _get_tras_login(self, url, timeout):
+        if not self.login():
+            raise RuntimeError("No se pudo renovar la sesión de HomeServe")
+
+        response = self.session.get(url, timeout=timeout)
+        response.raise_for_status()
+        if self._respuesta_requiere_login(response):
+            raise RuntimeError("HomeServe sigue solicitando iniciar sesión tras el reintento")
+        return response
 
     def obtener(self):
         try:
@@ -1652,10 +1663,12 @@ def loop():
                 for sid in eliminados:
                     logger.info("🧹 [MONITOR] Se eliminó el reintento del servicio %s porque ya no aparece", sid)
 
-            for sid, txt in actuales.items():
-                procesar_servicio_monitor(sid, txt)
-            
-            SERVICIOS_ACTUALES = actuales
+                for sid, txt in actuales.items():
+                    procesar_servicio_monitor(sid, txt)
+
+                SERVICIOS_ACTUALES = actuales
+            else:
+                logger.warning("HomeServe no está disponible; conservaré la última lista válida de servicios")
             time.sleep(INTERVALO)
         except Exception as e:
             logger.error(f"Loop error: {e}")
