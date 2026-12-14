@@ -43,6 +43,25 @@ class AutoCaducidadTests(unittest.TestCase):
             timeout=10,
         )
 
+    def test_homeserve_no_reintenta_login_si_el_servidor_responde_500(self):
+        import requests
+        from main import ASIGNACION_URL, HomeServe
+
+        servicio = HomeServe()
+        respuesta = Mock(status_code=500)
+        respuesta.raise_for_status.side_effect = requests.HTTPError(
+            "500 Server Error",
+            response=respuesta,
+        )
+        servicio.session.get = Mock(return_value=respuesta)
+        servicio.login = Mock(return_value=False)
+
+        with self.assertRaises(requests.HTTPError):
+            servicio._get_con_relogin(ASIGNACION_URL, timeout=15)
+
+        servicio.session.get.assert_called_once_with(ASIGNACION_URL, timeout=15)
+        servicio.login.assert_not_called()
+
     def test_calcular_fecha_caducidad_ignora_fines_de_semana(self):
         self.assertEqual(
             calcular_fecha_caducidad(datetime(2026, 9, 5, 10, 0)),
