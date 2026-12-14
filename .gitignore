@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+arranque.txt
+__pycache__/
+*.py[cod]
