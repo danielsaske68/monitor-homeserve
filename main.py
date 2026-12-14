@@ -2616,6 +2616,11 @@ def webhook():
 # PANEL NUBE RAILWAY (SECURED)
 # =========================================================
 
+@app.route("/health")
+def health():
+    return jsonify(ok=True), 200
+
+
 def comprobar_login():
     auth = request.authorization
     return auth and auth.username == ADMIN_USER and auth.password == ADMIN_PASS
