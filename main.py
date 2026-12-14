@@ -5,12 +5,13 @@ import logging
 import re
 import requests
 import sqlite3
+from io import BytesIO
 from urllib.parse import quote_plus
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from bs4 import BeautifulSoup
-from flask import Flask, request, jsonify, send_from_directory, render_template_string
+from flask import Flask, request, jsonify, send_from_directory, send_file, render_template_string
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from werkzeug.utils import secure_filename
@@ -67,9 +68,46 @@ WHATSAPP_TEL_STATE = {}
 
 DATA_DIR = os.getenv("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "usuarios.db")
-os.makedirs(DATA_DIR, exist_ok=True)
+SUPABASE_DB_URL = os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL")
+if not SUPABASE_DB_URL:
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    @staticmethod
+    def _sql(query):
+        return query.replace("?", "%s")
+
+    def execute(self, query, parameters=()):
+        return self.connection.execute(self._sql(query), parameters)
+
+    def executemany(self, query, parameters):
+        return self.connection.cursor().executemany(self._sql(query), parameters)
+
+    def commit(self):
+        self.connection.commit()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self.connection.__exit__(exc_type, exc_value, traceback)
 
 def get_db():
+    if SUPABASE_DB_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        connection = psycopg.connect(
+            SUPABASE_DB_URL,
+            connect_timeout=10,
+            row_factory=dict_row,
+        )
+        return PostgresConnection(connection)
+
     conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
     return conn
@@ -430,9 +468,21 @@ def init_db():
                 fecha TEXT NOT NULL
             )
         """)
-        columnas = [r[1] for r in conn.execute("PRAGMA table_info(seguimiento)").fetchall()]
-        if "fecha_caducidad" not in columnas:
-            conn.execute("ALTER TABLE seguimiento ADD COLUMN fecha_caducidad TIMESTAMP")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS archivos (
+                nombre TEXT PRIMARY KEY,
+                contenido BYTEA NOT NULL,
+                actualizado TIMESTAMP NOT NULL
+            )
+        """)
+        if SUPABASE_DB_URL:
+            conn.execute(
+                "ALTER TABLE seguimiento ADD COLUMN IF NOT EXISTS fecha_caducidad TIMESTAMP"
+            )
+        else:
+            columnas = [r[1] for r in conn.execute("PRAGMA table_info(seguimiento)").fetchall()]
+            if "fecha_caducidad" not in columnas:
+                conn.execute("ALTER TABLE seguimiento ADD COLUMN fecha_caducidad TIMESTAMP")
         conn.commit()
 
 
@@ -992,7 +1042,10 @@ def generar_mensaje_cita_sid(sid, fecha_hora=None, telefono_preferido=None):
 
 def guardar_usuario(chat_id):
     with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO usuarios (chat_id) VALUES (?)", (str(chat_id),))
+        conn.execute(
+            "INSERT INTO usuarios (chat_id) VALUES (?) ON CONFLICT(chat_id) DO NOTHING",
+            (str(chat_id),),
+        )
         conn.commit()
 
 def obtener_usuarios():
@@ -1029,21 +1082,72 @@ init_db()
 def file_path(chat):
     return os.path.join(DATA_DIR, f"servicios_{chat}.txt")
 
+def guardar_archivo(nombre, contenido):
+    if not SUPABASE_DB_URL:
+        with open(os.path.join(DATA_DIR, nombre), "wb") as archivo:
+            archivo.write(contenido)
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO archivos (nombre, contenido, actualizado)
+            VALUES (?, ?, ?)
+            ON CONFLICT(nombre) DO UPDATE SET
+                contenido=excluded.contenido,
+                actualizado=excluded.actualizado
+            """,
+            (nombre, contenido, datetime.now()),
+        )
+        conn.commit()
+
+def leer_archivo(nombre):
+    if not SUPABASE_DB_URL:
+        try:
+            with open(os.path.join(DATA_DIR, nombre), "rb") as archivo:
+                return archivo.read()
+        except FileNotFoundError:
+            return None
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT contenido FROM archivos WHERE nombre=?",
+            (nombre,),
+        ).fetchone()
+        return bytes(row["contenido"]) if row else None
+
+def listar_archivos():
+    if not SUPABASE_DB_URL:
+        return os.listdir(DATA_DIR)
+
+    with get_db() as conn:
+        filas = conn.execute("SELECT nombre FROM archivos ORDER BY nombre").fetchall()
+        return [fila["nombre"] for fila in filas]
+
+def eliminar_archivo(nombre):
+    if not SUPABASE_DB_URL:
+        path = os.path.join(DATA_DIR, nombre)
+        if os.path.exists(path):
+            os.remove(path)
+        return
+
+    with get_db() as conn:
+        conn.execute("DELETE FROM archivos WHERE nombre=?", (nombre,))
+        conn.commit()
+
 def add_service(chat, text):
-    with open(file_path(chat), "a", encoding="utf-8") as f:
-        f.write(text + "\n")
+    nombre = f"servicios_{chat}.txt"
+    contenido_actual = leer_archivo(nombre) or b""
+    guardar_archivo(nombre, contenido_actual + (text + "\n").encode("utf-8"))
 
 def read_services(chat):
-    try:
-        with open(file_path(chat), "r", encoding="utf-8") as f:
-            return f.read()
-    except Exception:
-        return ""
+    contenido = leer_archivo(f"servicios_{chat}.txt")
+    return contenido.decode("utf-8") if contenido is not None else ""
 
 def clear_services(chat):
-    path = file_path(chat)
-    if os.path.exists(path):
-        open(path, "w").close()
+    nombre = f"servicios_{chat}.txt"
+    if leer_archivo(nombre) is not None:
+        guardar_archivo(nombre, b"")
 
 # =========================================================
 # TELEGRAM
@@ -1372,7 +1476,7 @@ class HomeServe:
                 timeout=10
             )
             r.raise_for_status()
-            if not getattr(r, "text", "").strip() or self._respuesta_requiere_login(r):
+            if not getattr(r, "text", "").strip() or self._respuesta_requiere_login(r, comprobar_url=False):
                 logger.warning("Login de HomeServe no confirmado: la web mantiene el formulario de acceso")
                 return False
             return "error" not in r.text.lower()
@@ -1381,12 +1485,12 @@ class HomeServe:
             return False
 
     @staticmethod
-    def _respuesta_requiere_login(response):
+    def _respuesta_requiere_login(response, comprobar_url=True):
         if getattr(response, "status_code", 200) in (401, 403):
             return True
 
         url_final = str(getattr(response, "url", "") or "").lower()
-        if "w3exec=prof_pass" in url_final:
+        if comprobar_url and "w3exec=prof_pass" in url_final:
             return True
 
         html = getattr(response, "text", "") or ""
@@ -2101,10 +2205,14 @@ def webhook():
             tg_edit(chat, msg_id, contenido if contenido else "Vacío", botones_num_serv())
 
         elif action == "DOWN_SERV":
-            path = file_path(chat)
-            if os.path.exists(path):
-                with open(path, "rb") as f:
-                    requests.post(f"{TELEGRAM_API}/sendDocument", data={"chat_id": chat}, files={"document": f}, timeout=15)
+            contenido = leer_archivo(f"servicios_{chat}.txt")
+            if contenido is not None:
+                requests.post(
+                    f"{TELEGRAM_API}/sendDocument",
+                    data={"chat_id": chat},
+                    files={"document": (f"servicios_{chat}.txt", contenido)},
+                    timeout=15,
+                )
 
         elif action == "BACK_NUM_SERV":
             tg_edit(chat, msg_id, "📦 Menú", botones())
@@ -2517,7 +2625,7 @@ def nube():
     if not comprobar_login():
         return ("Acceso denegado", 401, {"WWW-Authenticate": 'Basic realm="Nube Railway"'})
 
-    archivos = os.listdir(DATA_DIR)
+    archivos = listar_archivos()
     html = """
     <!doctype html>
     <html>
@@ -2553,7 +2661,7 @@ def subir_archivo():
     archivo = request.files.get("archivo")
     if archivo and archivo.filename:
         filename = secure_filename(archivo.filename)
-        archivo.save(os.path.join(DATA_DIR, filename))
+        guardar_archivo(filename, archivo.read())
 
     return 'Archivo subido correctamente<br><a href="/">Volver</a>'
 
@@ -2561,7 +2669,13 @@ def subir_archivo():
 def descargar_archivo(nombre):
     if not comprobar_login():
         return "No autorizado", 401
-    return send_from_directory(DATA_DIR, secure_filename(nombre), as_attachment=True)
+    filename = secure_filename(nombre)
+    if SUPABASE_DB_URL:
+        contenido = leer_archivo(filename)
+        if contenido is None:
+            return "Archivo no encontrado", 404
+        return send_file(BytesIO(contenido), as_attachment=True, download_name=filename)
+    return send_from_directory(DATA_DIR, filename, as_attachment=True)
 
 @app.route("/eliminar/<nombre>")
 def eliminar_archivo(nombre):
@@ -2572,9 +2686,7 @@ def eliminar_archivo(nombre):
     if filename == "usuarios.db":
         return '❌ No puedes eliminar usuarios.db<br><a href="/">Volver</a>'
 
-    ruta = os.path.join(DATA_DIR, filename)
-    if os.path.exists(ruta):
-        os.remove(ruta)
+    eliminar_archivo(filename)
 
     return '✅ Archivo eliminado<br><a href="/">Volver</a>'
 
