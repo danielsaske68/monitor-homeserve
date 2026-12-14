@@ -1357,21 +1357,65 @@ class HomeServe:
 
     def login(self):
         try:
-            self.session.get(LOGIN_URL, timeout=10)
+            inicio = self.session.get(LOGIN_URL, timeout=10)
+            inicio.raise_for_status()
             r = self.session.post(
                 LOGIN_URL,
                 data={"CODIGO": USUARIO, "PASSW": PASSWORD, "BTN": "Aceptar"},
                 timeout=10
             )
+            r.raise_for_status()
+            if not getattr(r, "text", "").strip() or self._respuesta_requiere_login(r):
+                logger.warning("Login de HomeServe no confirmado: la web mantiene el formulario de acceso")
+                return False
             return "error" not in r.text.lower()
         except Exception as e:
             logger.error(f"Login Exception: {e}")
             return False
 
+    @staticmethod
+    def _respuesta_requiere_login(response):
+        if getattr(response, "status_code", 200) in (401, 403):
+            return True
+
+        url_final = str(getattr(response, "url", "") or "").lower()
+        if "w3exec=prof_pass" in url_final:
+            return True
+
+        html = getattr(response, "text", "") or ""
+        if not isinstance(html, str) or not html.strip():
+            return False
+        soup = BeautifulSoup(html, "html.parser")
+        for form in soup.find_all("form"):
+            campos = {
+                (campo.get("name") or "").strip().upper()
+                for campo in form.select("input[name]")
+            }
+            if {"CODIGO", "PASSW"}.issubset(campos):
+                return True
+        return False
+
+    def _get_con_relogin(self, url, timeout):
+        try:
+            response = self.session.get(url, timeout=timeout)
+            response.raise_for_status()
+            if not self._respuesta_requiere_login(response):
+                return response
+            raise RuntimeError("HomeServe devolvió el formulario de inicio de sesión")
+        except Exception as exc:
+            logger.warning("Error al consultar HomeServe; intentando renovar la sesión: %s", exc)
+            if not self.login():
+                raise RuntimeError("No se pudo renovar la sesión de HomeServe") from exc
+
+            response = self.session.get(url, timeout=timeout)
+            response.raise_for_status()
+            if self._respuesta_requiere_login(response):
+                raise RuntimeError("HomeServe sigue solicitando iniciar sesión tras el reintento")
+            return response
+
     def obtener(self):
         try:
-            r = self.session.get(ASIGNACION_URL, timeout=15)
-            r.raise_for_status()
+            r = self._get_con_relogin(ASIGNACION_URL, timeout=15)
             text = BeautifulSoup(r.text, "html.parser").get_text("\n")
             bloques = re.split(r"\n(?=\d{7,8}\s)", text)
             servicios = {}
@@ -1383,28 +1427,12 @@ class HomeServe:
             return servicios
         except Exception as e:
             self.ultimo_obtener_ok = False
-            logger.warning(f"Error obtener, re-intentando login: {e}")
-            if self.login():
-                try:
-                    r = self.session.get(ASIGNACION_URL, timeout=15)
-                    r.raise_for_status()
-                    text = BeautifulSoup(r.text, "html.parser").get_text("\n")
-                    bloques = re.split(r"\n(?=\d{7,8}\s)", text)
-                    servicios = {}
-                    for b in bloques:
-                        m = re.search(r"\b\d{7,8}\b", b)
-                        if m:
-                            servicios[m.group(0)] = " ".join(b.split())
-                    self.ultimo_obtener_ok = True
-                    return servicios
-                except Exception as ex:
-                    logger.error(f"Error definitivo obtener: {ex}")
-            self.ultimo_obtener_ok = False
+            logger.error("Error definitivo al obtener asignaciones de HomeServe: %s", e)
             return {}
 
     def obtener_curso(self):
         try:
-            r = self.session.get(SERVICIOS_CURSO_URL, timeout=10)
+            r = self._get_con_relogin(SERVICIOS_CURSO_URL, timeout=10)
             r.encoding = "latin-1"
             text = BeautifulSoup(r.text, "html.parser").get_text("\n")
             bloques = re.split(r"\n(?=\d{7,8}\s)", text)
@@ -1416,7 +1444,6 @@ class HomeServe:
             return servicios
         except Exception as e:
             logger.error(f"Error obtener_curso: {e}")
-            self.login()
             return {}
 
     def _payload_formulario_servicio(self, sid):
@@ -1554,7 +1581,7 @@ homeserve = HomeServe()
 
 def aceptar_servicio(sid):
     url = f"{BASE_URL}?w3exec=prof_asignacion&servicio={sid}"
-    response = homeserve.session.get(url, timeout=15)
+    response = homeserve._get_con_relogin(url, timeout=15)
     html = response.text.lower()
     errores = ["error", "illegal", "denegado", "caducada", "no autorizado", "acceso inválido"]
     return not any(error in html for error in errores)
@@ -1568,10 +1595,42 @@ def intentar_autoaceptar(sid):
             cancelar_autoaceptar(sid)
             logger.info("🤖 [MONITOR] Servicio %s autoaceptado; se desactiva el reintento", sid)
             return True
-        logger.warning("No se pudo autoaceptar el servicio %s; se reintentará al reaparecer", sid)
+        logger.warning("No se pudo autoaceptar el servicio %s; se reintentará en la siguiente consulta", sid)
     except Exception as exc:
         logger.error("Error al autoaceptar servicio %s: %s", sid, exc)
     return False
+
+
+def procesar_servicio_monitor(sid, texto):
+    es_nuevo = sid not in SERVICIOS_ACTUALES
+
+    if es_nuevo and servicio_en_spam(sid):
+        logger.info("🔕 [MONITOR] Servicio %s silenciado por spam hoy", sid)
+        return
+
+    if servicio_autoaceptar(sid):
+        if intentar_autoaceptar(sid):
+            return
+        if es_nuevo:
+            aviso = (
+                f"⚠️ No se pudo aceptar automáticamente el servicio <b>{sid}</b>. "
+                "Volveré a intentarlo en cada consulta:"
+            )
+            for usuario in obtener_usuarios():
+                tg_send(
+                    usuario,
+                    f"{aviso}\n\n{resumen_servicio_alerta(texto, sid)}",
+                    botones_servicio(sid, texto),
+                )
+        return
+
+    if not es_nuevo:
+        return
+
+    logger.info("🚨 [NUEVO SERVICIO] Detectado servicio ID: %s", sid)
+    mensaje_nuevo = resumen_servicio_alerta(texto, sid)
+    for usuario in obtener_usuarios():
+        tg_send(usuario, mensaje_nuevo, botones_servicio(sid, texto))
 
 
 # =========================================================
@@ -1594,28 +1653,7 @@ def loop():
                     logger.info("🧹 [MONITOR] Se eliminó el reintento del servicio %s porque ya no aparece", sid)
 
             for sid, txt in actuales.items():
-                if sid not in SERVICIOS_ACTUALES:
-                    if servicio_en_spam(sid):
-                        logger.info("🔕 [MONITOR] Servicio %s silenciado por spam hoy", sid)
-                        continue
-                    if servicio_autoaceptar(sid):
-                        if intentar_autoaceptar(sid):
-                            continue
-                        aviso_autoaceptar = (
-                            f"⚠️ No se pudo aceptar automáticamente el servicio <b>{sid}</b>. "
-                            "Volveré a intentarlo cuando reaparezca:"
-                        )
-                        for u in obtener_usuarios():
-                            tg_send(
-                                u,
-                                f"{aviso_autoaceptar}\n\n{resumen_servicio_alerta(txt, sid)}",
-                                botones_servicio(sid, txt),
-                            )
-                        continue
-                    logger.info(f"🚨 [NUEVO SERVICIO] Detectado servicio ID: {sid}")
-                    mensaje_nuevo = resumen_servicio_alerta(txt, sid)
-                    for u in obtener_usuarios():
-                        tg_send(u, mensaje_nuevo, botones_servicio(sid, txt))
+                procesar_servicio_monitor(sid, txt)
             
             SERVICIOS_ACTUALES = actuales
             time.sleep(INTERVALO)
@@ -2414,7 +2452,7 @@ def webhook():
                     tg_edit(
                         chat, msg_id,
                         f"⚠️ No se pudo aceptar ahora el servicio {sid}. Seguiré intentándolo automáticamente "
-                        "cada vez que vuelva a aparecer, hasta que se acepte.",
+                        "en cada consulta, hasta que se acepte.",
                         botones_servicio(sid, SERVICIOS_ACTUALES.get(sid, "")),
                     )
             except Exception as e:
@@ -2422,7 +2460,7 @@ def webhook():
                 tg_edit(
                     chat, msg_id,
                     f"⚠️ Error al intentar aceptar el servicio {sid}: {e}. Seguiré intentándolo "
-                    "automáticamente cada vez que vuelva a aparecer, hasta que se acepte.",
+                    "automáticamente en cada consulta, hasta que se acepte.",
                     botones_servicio(sid, SERVICIOS_ACTUALES.get(sid, "")),
                 )
 

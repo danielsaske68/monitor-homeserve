@@ -13,6 +13,36 @@ from main import (
 
 
 class AutoCaducidadTests(unittest.TestCase):
+    def test_homeserve_reintenta_la_consulta_si_la_sesion_ha_caducado(self):
+        from main import ASIGNACION_URL, HomeServe, LOGIN_URL, PASSWORD, USUARIO
+
+        servicio = HomeServe()
+        formulario_login = Mock(
+            status_code=200,
+            text='<form><input name="CODIGO"><input name="PASSW"></form>',
+            url=ASIGNACION_URL,
+        )
+        respuesta_login = Mock(status_code=200, text="<html>Acceso correcto</html>")
+        respuesta_asignacion = Mock(
+            status_code=200,
+            text="<html>16123456 Fontanero VALENCIA (46001)</html>",
+            url=ASIGNACION_URL,
+        )
+        servicio.session.get = Mock(
+            side_effect=[formulario_login, Mock(status_code=200), respuesta_asignacion]
+        )
+        servicio.session.post = Mock(return_value=respuesta_login)
+
+        response = servicio._get_con_relogin(ASIGNACION_URL, timeout=15)
+
+        self.assertIs(response, respuesta_asignacion)
+        self.assertEqual(servicio.session.get.call_count, 3)
+        servicio.session.post.assert_called_once_with(
+            LOGIN_URL,
+            data={"CODIGO": USUARIO, "PASSW": PASSWORD, "BTN": "Aceptar"},
+            timeout=10,
+        )
+
     def test_calcular_fecha_caducidad_ignora_fines_de_semana(self):
         self.assertEqual(
             calcular_fecha_caducidad(datetime(2026, 9, 5, 10, 0)),
@@ -245,6 +275,18 @@ class AutoCaducidadTests(unittest.TestCase):
             self.assertTrue(intentar_autoaceptar(sid))
         aceptar.assert_called_once_with(sid)
         self.assertFalse(servicio_autoaceptar(sid))
+
+    def test_autoaceptar_se_reintenta_mientras_el_servicio_sigue_visible(self):
+        from main import SERVICIOS_ACTUALES, procesar_servicio_monitor
+
+        sid = "forzar_aceptar_servicio_visible_test"
+        with patch.dict("main.SERVICIOS_ACTUALES", {sid: "servicio visible"}), \
+                patch("main.servicio_en_spam", return_value=False), \
+                patch("main.servicio_autoaceptar", return_value=True), \
+                patch("main.intentar_autoaceptar", return_value=False) as intentar:
+            procesar_servicio_monitor(sid, "servicio visible")
+
+        intentar.assert_called_once_with(sid)
 
     def test_enlace_mapa_no_usa_el_mensaje_completo_si_no_reconoce_direccion(self):
         from main import botones_servicio
