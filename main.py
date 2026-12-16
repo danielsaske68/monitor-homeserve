@@ -13,6 +13,11 @@ from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from flask import Flask, request, jsonify, send_from_directory, send_file, render_template_string
 from datetime import datetime, timedelta
+try:
+    from zoneinfo import ZoneInfo
+    ZONA_ESPANA = ZoneInfo("Europe/Madrid")
+except Exception:  # sin base de datos de zonas horarias: se usa UTC+1 como aproximación
+    ZONA_ESPANA = None
 from dotenv import load_dotenv
 from werkzeug.utils import secure_filename
 
@@ -34,7 +39,7 @@ load_dotenv()
 USUARIO = os.getenv("USUARIO")
 PASSWORD = os.getenv("PASSWORD")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-INTERVALO = int(os.getenv("INTERVALO_SEGUNDOS", 40))
+INTERVALO = int(os.getenv("INTERVALO_SEGUNDOS", 20))
 ADMIN_USER = os.getenv("ADMIN_USER", "admin")
 ADMIN_PASS = os.getenv("ADMIN_PASS", "1234")
 
@@ -55,6 +60,32 @@ app = Flask(__name__)
 # =========================================================
 
 SERVICIOS_ACTUALES = {}
+ULTIMA_RENOVACION_SESION = [0.0]
+RENOVAR_SESION_SI_VACIO_SEG = 300
+RENOVAR_SESION_PERIODICA_SEG = 1200
+ULTIMO_LOGIN_OK = [0.0]
+PAUSA_NOCTURNA_INICIO_H = 0   # el monitor se pausa a las 00:00 (hora de España)
+PAUSA_NOCTURNA_FIN_H = 4      # y vuelve a las 04:00 (hora de España)
+PENDIENTES_AUTOACEPTAR = set()  # forzados de hoy cuyo último intento de aceptar falló
+
+
+def ahora_espana():
+    if ZONA_ESPANA is not None:
+        return datetime.now(ZONA_ESPANA)
+    return datetime.utcnow() + timedelta(hours=1)
+
+
+def hoy_espana_iso():
+    return ahora_espana().date().isoformat()
+
+
+def segundos_hasta_fin_pausa(ahora=None):
+    """0 si el monitor debe trabajar; si estamos en la franja de pausa, segundos que faltan para que acabe."""
+    ahora = ahora or ahora_espana()
+    if PAUSA_NOCTURNA_INICIO_H <= ahora.hour < PAUSA_NOCTURNA_FIN_H:
+        fin = ahora.replace(hour=PAUSA_NOCTURNA_FIN_H, minute=0, second=0, microsecond=0)
+        return max(1.0, (fin - ahora).total_seconds())
+    return 0
 USER_STATE = {}
 SERV_STATE = {}
 BAREMO_STATE = {}
@@ -515,7 +546,7 @@ def limpiar_spam_caducado(fecha=None):
 
 
 def programar_autoaceptar(sid, fecha=None):
-    fecha = fecha or datetime.now().date().isoformat()
+    fecha = fecha or hoy_espana_iso()
     with get_db() as conn:
         conn.execute(
             "INSERT INTO servicios_autoaceptar (sid, fecha) VALUES (?, ?) "
@@ -526,24 +557,20 @@ def programar_autoaceptar(sid, fecha=None):
 
 
 def cancelar_autoaceptar(sid):
+    PENDIENTES_AUTOACEPTAR.discard(str(sid))
     with get_db() as conn:
         cursor = conn.execute("DELETE FROM servicios_autoaceptar WHERE sid=?", (str(sid),))
         conn.commit()
         return cursor.rowcount > 0
 
 
-def limpiar_autoaceptar_ausentes(servicios):
-    sids_activos = {str(sid) for sid in servicios}
+def limpiar_autoaceptar_caducado(fecha=None):
+    """Al cambiar el día (hora de España) se eliminan los servicios forzados de días anteriores."""
+    fecha = fecha or hoy_espana_iso()
     with get_db() as conn:
-        rows = conn.execute("SELECT sid FROM servicios_autoaceptar").fetchall()
-        ausentes = [row["sid"] for row in rows if row["sid"] not in sids_activos]
-        if ausentes:
-            conn.executemany(
-                "DELETE FROM servicios_autoaceptar WHERE sid=?",
-                [(sid,) for sid in ausentes],
-            )
-            conn.commit()
-        return ausentes
+        cursor = conn.execute("DELETE FROM servicios_autoaceptar WHERE fecha < ?", (fecha,))
+        conn.commit()
+        return cursor.rowcount
 
 
 def cancelar_spam_servicio(sid):
@@ -554,10 +581,11 @@ def cancelar_spam_servicio(sid):
 
 
 def servicio_autoaceptar(sid, fecha=None):
+    fecha = fecha or hoy_espana_iso()
     with get_db() as conn:
         return conn.execute(
-            "SELECT 1 FROM servicios_autoaceptar WHERE sid=?",
-            (str(sid),),
+            "SELECT 1 FROM servicios_autoaceptar WHERE sid=? AND fecha=?",
+            (str(sid), fecha),
         ).fetchone() is not None
 
 
@@ -1447,6 +1475,7 @@ def lista_cambio(servicios):
 class HomeServe:
     def __init__(self):
         self.ultimo_obtener_ok = False
+        self.ultima_respuesta_info = ""
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -1528,9 +1557,18 @@ class HomeServe:
             raise RuntimeError("HomeServe sigue solicitando iniciar sesión tras el reintento")
         return response
 
+    def renovar_sesion(self):
+        """Descarta las cookies actuales y hace un login limpio."""
+        try:
+            self.session.cookies.clear()
+        except Exception:
+            pass
+        return self.login()
+
     def obtener(self):
         try:
             r = self._get_con_relogin(ASIGNACION_URL, timeout=15)
+            self.ultima_respuesta_info = f"url={getattr(r, 'url', '')} status={getattr(r, 'status_code', '')} bytes={len(r.text or '')}"
             text = BeautifulSoup(r.text, "html.parser").get_text("\n")
             bloques = re.split(r"\n(?=\d{7,8}\s)", text)
             servicios = {}
@@ -1703,17 +1741,31 @@ def aceptar_servicio(sid):
 
 
 def intentar_autoaceptar(sid):
+    """None si el servicio no está forzado hoy; True si se aceptó; False si falló (se reintentará).
+    Aceptar NO borra el forzado: si el mismo número vuelve a salir hoy, se aceptará solo otra vez."""
     if not servicio_autoaceptar(sid):
         return None
     try:
         if aceptar_servicio(sid):
-            cancelar_autoaceptar(sid)
-            logger.info("🤖 [MONITOR] Servicio %s autoaceptado; se desactiva el reintento", sid)
+            PENDIENTES_AUTOACEPTAR.discard(str(sid))
+            logger.info("🤖 [MONITOR] Servicio %s autoaceptado (forzado de hoy)", sid)
             return True
         logger.warning("No se pudo autoaceptar el servicio %s; se reintentará en la siguiente consulta", sid)
     except Exception as exc:
         logger.error("Error al autoaceptar servicio %s: %s", sid, exc)
+    PENDIENTES_AUTOACEPTAR.add(str(sid))
     return False
+
+
+def mensaje_servicio_autoaceptado(texto, sid):
+    direccion = extraer_direccion_servicio(texto)
+    localidad = extraer_localidad_servicio(texto)
+    if direccion and localidad:
+        direccion = f"{direccion}, {localidad}"
+    mensaje = f"✅ <b>Servicio {sid} aceptado automáticamente</b> (forzado de hoy)"
+    if direccion:
+        mensaje += f"\n📍 <b>Dirección:</b> {direccion}"
+    return mensaje
 
 
 def procesar_servicio_monitor(sid, texto):
@@ -1724,7 +1776,13 @@ def procesar_servicio_monitor(sid, texto):
         return
 
     if servicio_autoaceptar(sid):
+        if not es_nuevo and str(sid) not in PENDIENTES_AUTOACEPTAR:
+            return  # ya aceptado y sigue visible un rato: no insistir ni avisar
         if intentar_autoaceptar(sid):
+            # aceptado: solo un mensaje corto de confirmación, sin botones
+            mensaje_ok = mensaje_servicio_autoaceptado(texto, sid)
+            for usuario in obtener_usuarios():
+                tg_send(usuario, mensaje_ok)
             return
         if es_nuevo:
             aviso = (
@@ -1755,17 +1813,53 @@ def procesar_servicio_monitor(sid, texto):
 def loop():
     global SERVICIOS_ACTUALES
     homeserve.login()
+    logger.info("⏱️ [MONITOR] Intervalo de consulta: %s segundos", INTERVALO)
+    en_pausa = False
 
     while True:
         try:
+            espera_pausa = segundos_hasta_fin_pausa()
+            if espera_pausa:
+                if not en_pausa:
+                    en_pausa = True
+                    logger.info("🌙 [MONITOR] Pausa nocturna (hora de España) hasta las %02d:00", PAUSA_NOCTURNA_FIN_H)
+                time.sleep(min(espera_pausa, 300))
+                continue
+            if en_pausa:
+                en_pausa = False
+                ULTIMO_LOGIN_OK[0] = 0.0  # fuerza un login limpio al volver
+                logger.info("☀️ [MONITOR] Fin de la pausa nocturna: se reanuda la vigilancia")
+
             limpiar_spam_caducado()
+            if limpiar_autoaceptar_caducado():
+                logger.info("🧹 [MONITOR] Nuevo día: se eliminaron los servicios forzados de ayer")
             logger.info("🔎 [MONITOR] Consultando asignación de nuevos servicios...")
+            if time.time() - ULTIMO_LOGIN_OK[0] >= RENOVAR_SESION_PERIODICA_SEG:
+                # Renovación preventiva: no esperar a que la sesión caduque en silencio.
+                if homeserve.renovar_sesion():
+                    ULTIMO_LOGIN_OK[0] = time.time()
+                    ULTIMA_RENOVACION_SESION[0] = time.time()
+                    logger.info("🔑 [MONITOR] Sesión de HomeServe renovada de forma preventiva")
+                else:
+                    logger.warning("🔑 [MONITOR] No se pudo renovar la sesión preventiva; se reintentará en la siguiente consulta")
             actuales = homeserve.obtener()
+            if (
+                not actuales
+                and homeserve.ultimo_obtener_ok
+                and time.time() - ULTIMA_RENOVACION_SESION[0] >= RENOVAR_SESION_SI_VACIO_SEG
+            ):
+                # 0 servicios puede ser real o una sesión caducada que HomeServe no marca como login.
+                logger.warning("♻️ [MONITOR] 0 servicios: renuevo la sesión y compruebo de nuevo (%s)", homeserve.ultima_respuesta_info)
+                ULTIMA_RENOVACION_SESION[0] = time.time()
+                if homeserve.renovar_sesion():
+                    ULTIMO_LOGIN_OK[0] = time.time()
+                    actuales = homeserve.obtener()
+                    logger.info("♻️ [MONITOR] Tras renovar sesión: %s servicios (%s)", len(actuales), homeserve.ultima_respuesta_info)
+                else:
+                    logger.warning("♻️ [MONITOR] No se pudo renovar la sesión")
             logger.info(f"📊 [MONITOR] Servicios encontrados en la web: {len(actuales)}")
             if homeserve.ultimo_obtener_ok:
-                eliminados = limpiar_autoaceptar_ausentes(actuales)
-                for sid in eliminados:
-                    logger.info("🧹 [MONITOR] Se eliminó el reintento del servicio %s porque ya no aparece", sid)
+                PENDIENTES_AUTOACEPTAR.intersection_update({str(x) for x in actuales})
 
                 for sid, txt in actuales.items():
                     procesar_servicio_monitor(sid, txt)
@@ -2567,17 +2661,24 @@ def webhook():
             programar_autoaceptar(sid)
             try:
                 if aceptar_servicio(sid):
-                    cancelar_autoaceptar(sid)
-                    tg_edit(chat, msg_id, f"✅ Servicio {sid} aceptado correctamente.", botones())
+                    PENDIENTES_AUTOACEPTAR.discard(str(sid))
+                    tg_edit(
+                        chat, msg_id,
+                        f"✅ Servicio {sid} aceptado correctamente.\n"
+                        "⚡ Si vuelve a salir hoy, lo aceptaré solo y sin avisarte.",
+                        botones(),
+                    )
                 else:
+                    PENDIENTES_AUTOACEPTAR.add(str(sid))
                     tg_edit(
                         chat, msg_id,
                         f"⚠️ No se pudo aceptar ahora el servicio {sid}. Seguiré intentándolo automáticamente "
-                        "en cada consulta, hasta que se acepte.",
+                        "en cada consulta, hasta que se acepte. Hoy no te volveré a avisar de este servicio.",
                         botones_servicio(sid, SERVICIOS_ACTUALES.get(sid, "")),
                     )
             except Exception as e:
                 logger.error("Error al forzar aceptación del servicio %s: %s", sid, e)
+                PENDIENTES_AUTOACEPTAR.add(str(sid))
                 tg_edit(
                     chat, msg_id,
                     f"⚠️ Error al intentar aceptar el servicio {sid}: {e}. Seguiré intentándolo "
