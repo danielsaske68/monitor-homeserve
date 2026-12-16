@@ -49,8 +49,19 @@ class AutoCaducidadTests(unittest.TestCase):
         cursor.fetchall.return_value = [{"nombre": "servicios_123.txt"}]
         connection.execute.return_value = cursor
 
+        import threading
+        hilo_test = threading.get_ident()
+        otro_hilo = Mock()
+        otro_hilo.__enter__ = Mock(return_value=otro_hilo)
+        otro_hilo.__exit__ = Mock(return_value=False)
+        otro_hilo.execute.return_value = Mock(fetchone=Mock(return_value=None), fetchall=Mock(return_value=[]), rowcount=0)
+
+        def get_db_falso():
+            # el monitor corre en segundo plano: sus llamadas no deben contar en este test
+            return connection if threading.get_ident() == hilo_test else otro_hilo
+
         with patch("main.SUPABASE_DB_URL", "postgresql://test"), \
-                patch("main.get_db", return_value=connection):
+                patch("main.get_db", side_effect=get_db_falso):
             guardar_archivo("servicios_123.txt", b"contenido persistente")
             contenido = leer_archivo("servicios_123.txt")
             nombres = listar_archivos()
@@ -270,8 +281,13 @@ class AutoCaducidadTests(unittest.TestCase):
         self.assertEqual(limpiar_spam_caducado(manana), 1)
         self.assertFalse(servicio_en_spam(sid, manana))
 
-    def test_forzar_aceptar_persiste_hasta_que_se_cancela(self):
-        from main import cancelar_autoaceptar, programar_autoaceptar, servicio_autoaceptar
+    def test_forzar_aceptar_vale_solo_para_hoy_y_se_limpia_al_cambiar_el_dia(self):
+        from main import (
+            cancelar_autoaceptar,
+            limpiar_autoaceptar_caducado,
+            programar_autoaceptar,
+            servicio_autoaceptar,
+        )
 
         sid = "forzar_aceptar_persistencia_test"
         hoy = datetime.now().date()
@@ -280,32 +296,21 @@ class AutoCaducidadTests(unittest.TestCase):
 
         self.assertTrue(servicio_autoaceptar(sid, hoy.isoformat()))
         self.assertFalse(servicio_autoaceptar("otro_servicio_test", hoy.isoformat()))
-        self.assertTrue(servicio_autoaceptar(sid, manana))
-        self.assertTrue(cancelar_autoaceptar(sid))
-        self.assertFalse(servicio_autoaceptar(sid))
+        self.assertFalse(servicio_autoaceptar(sid, manana))
+        self.assertEqual(limpiar_autoaceptar_caducado(manana), 1)
+        self.assertFalse(cancelar_autoaceptar(sid))
 
-    def test_limpiar_autoaceptar_borra_solo_ids_que_ya_no_aparecen(self):
-        from main import (
-            cancelar_autoaceptar,
-            limpiar_autoaceptar_ausentes,
-            programar_autoaceptar,
-            servicio_autoaceptar,
-        )
+    def test_forzar_aceptar_no_se_borra_cuando_el_servicio_desaparece_el_mismo_dia(self):
+        from main import cancelar_autoaceptar, limpiar_autoaceptar_caducado, programar_autoaceptar, servicio_autoaceptar
 
-        sid_activo = "forzar_activo_cleanup_test"
-        sid_ausente = "forzar_ausente_cleanup_test"
-        programar_autoaceptar(sid_activo)
-        programar_autoaceptar(sid_ausente)
+        sid = "forzar_ausente_mismo_dia_test"
+        programar_autoaceptar(sid)
+        limpiar_autoaceptar_caducado()  # solo borra días anteriores
+        self.assertTrue(servicio_autoaceptar(sid))
+        cancelar_autoaceptar(sid)
 
-        eliminados = limpiar_autoaceptar_ausentes({sid_activo: "Servicio actual"})
-
-        self.assertEqual(eliminados, [sid_ausente])
-        self.assertTrue(servicio_autoaceptar(sid_activo))
-        self.assertFalse(servicio_autoaceptar(sid_ausente))
-        cancelar_autoaceptar(sid_activo)
-
-    def test_boton_forzar_aceptar_guarda_reintentos_si_falla_y_los_quita_al_aceptar(self):
-        from main import app, cancelar_autoaceptar, intentar_autoaceptar, servicio_autoaceptar
+    def test_boton_forzar_aceptar_se_mantiene_activo_aunque_acepte_o_falle(self):
+        from main import PENDIENTES_AUTOACEPTAR, app, cancelar_autoaceptar, intentar_autoaceptar, servicio_autoaceptar
 
         sid = "forzar_aceptar_callback_test"
         client = app.test_client()
@@ -331,6 +336,7 @@ class AutoCaducidadTests(unittest.TestCase):
             response = enviar_forzar()
         self.assertEqual(response.status_code, 200)
         self.assertTrue(servicio_autoaceptar(sid))
+        self.assertIn(sid, PENDIENTES_AUTOACEPTAR)
 
         with patch("main.aceptar_servicio", return_value=False) as aceptar:
             self.assertFalse(intentar_autoaceptar(sid))
@@ -340,19 +346,109 @@ class AutoCaducidadTests(unittest.TestCase):
         with patch("main.aceptar_servicio", return_value=True) as aceptar:
             self.assertTrue(intentar_autoaceptar(sid))
         aceptar.assert_called_once_with(sid)
-        self.assertFalse(servicio_autoaceptar(sid))
+        self.assertTrue(servicio_autoaceptar(sid))  # sigue forzado hoy
+        self.assertNotIn(sid, PENDIENTES_AUTOACEPTAR)
+        cancelar_autoaceptar(sid)
 
-    def test_autoaceptar_se_reintenta_mientras_el_servicio_sigue_visible(self):
-        from main import SERVICIOS_ACTUALES, procesar_servicio_monitor
+    def test_forzado_que_vuelve_a_salir_hoy_se_acepta_solo_y_manda_confirmacion_ok(self):
+        from main import procesar_servicio_monitor
 
-        sid = "forzar_aceptar_servicio_visible_test"
-        with patch.dict("main.SERVICIOS_ACTUALES", {sid: "servicio visible"}), \
+        sid = "forzar_vuelve_a_salir_test"
+        with patch.dict("main.SERVICIOS_ACTUALES", {}, clear=True), \
                 patch("main.servicio_en_spam", return_value=False), \
                 patch("main.servicio_autoaceptar", return_value=True), \
-                patch("main.intentar_autoaceptar", return_value=False) as intentar:
-            procesar_servicio_monitor(sid, "servicio visible")
+                patch("main.aceptar_servicio", return_value=True) as aceptar, \
+                patch("main.obtener_usuarios", return_value=["1"]), \
+                patch("main.tg_send") as tg_send:
+            procesar_servicio_monitor(sid, "servicio nuevo")
+
+        aceptar.assert_called_once_with(sid)
+        self.assertEqual(tg_send.call_count, 1)
+        mensaje = tg_send.call_args.args[1]
+        self.assertIn("aceptado automáticamente", mensaje)
+        self.assertIn(sid, mensaje)
+        self.assertNotIn("Nuevo servicio", mensaje)
+        self.assertEqual(len(tg_send.call_args.args), 2)  # sin botones
+
+    def test_forzado_ya_aceptado_que_sigue_visible_no_se_vuelve_a_aceptar(self):
+        from main import procesar_servicio_monitor
+
+        sid = "forzar_sigue_visible_test"
+        with patch.dict("main.SERVICIOS_ACTUALES", {sid: "visible"}, clear=True), \
+                patch("main.servicio_en_spam", return_value=False), \
+                patch("main.servicio_autoaceptar", return_value=True), \
+                patch("main.aceptar_servicio", return_value=True) as aceptar, \
+                patch("main.tg_send") as tg_send:
+            procesar_servicio_monitor(sid, "visible")
+
+        aceptar.assert_not_called()
+        tg_send.assert_not_called()
+
+    def test_forzado_pendiente_se_reintenta_en_silencio_mientras_sigue_visible(self):
+        from main import procesar_servicio_monitor
+
+        sid = "forzar_pendiente_visible_test"
+        with patch.dict("main.SERVICIOS_ACTUALES", {sid: "visible"}, clear=True), \
+                patch("main.PENDIENTES_AUTOACEPTAR", {sid}), \
+                patch("main.servicio_en_spam", return_value=False), \
+                patch("main.servicio_autoaceptar", return_value=True), \
+                patch("main.intentar_autoaceptar", return_value=False) as intentar, \
+                patch("main.tg_send") as tg_send:
+            procesar_servicio_monitor(sid, "visible")
 
         intentar.assert_called_once_with(sid)
+        tg_send.assert_not_called()
+
+    def test_forzado_pendiente_que_por_fin_se_acepta_manda_confirmacion_ok(self):
+        from main import procesar_servicio_monitor
+
+        sid = "forzar_pendiente_acepta_test"
+        with patch.dict("main.SERVICIOS_ACTUALES", {sid: "visible"}, clear=True), \
+                patch("main.PENDIENTES_AUTOACEPTAR", {sid}), \
+                patch("main.servicio_en_spam", return_value=False), \
+                patch("main.servicio_autoaceptar", return_value=True), \
+                patch("main.intentar_autoaceptar", return_value=True), \
+                patch("main.obtener_usuarios", return_value=["1"]), \
+                patch("main.tg_send") as tg_send:
+            procesar_servicio_monitor(sid, "visible")
+
+        self.assertEqual(tg_send.call_count, 1)
+        self.assertIn("aceptado automáticamente", tg_send.call_args.args[1])
+
+    def test_forzado_nuevo_que_no_se_puede_aceptar_avisa_del_fallo(self):
+        from main import procesar_servicio_monitor
+
+        sid = "forzar_nuevo_falla_test"
+        with patch.dict("main.SERVICIOS_ACTUALES", {}, clear=True), \
+                patch("main.servicio_en_spam", return_value=False), \
+                patch("main.servicio_autoaceptar", return_value=True), \
+                patch("main.intentar_autoaceptar", return_value=False), \
+                patch("main.obtener_usuarios", return_value=["1"]), \
+                patch("main.tg_send") as tg_send:
+            procesar_servicio_monitor(sid, "servicio nuevo")
+
+        self.assertEqual(tg_send.call_count, 1)
+        self.assertIn("No se pudo aceptar", tg_send.call_args.args[1])
+
+    def test_pausa_nocturna_de_00_a_04_hora_de_espana(self):
+        from main import ZONA_ESPANA, segundos_hasta_fin_pausa
+
+        def hora(h, m=0):
+            base = datetime(2026, 12, 16, h, m, 0)
+            return base.replace(tzinfo=ZONA_ESPANA) if ZONA_ESPANA else base
+
+        self.assertEqual(segundos_hasta_fin_pausa(hora(23, 59)), 0)
+        self.assertEqual(segundos_hasta_fin_pausa(hora(0, 0)), 4 * 3600)
+        self.assertEqual(segundos_hasta_fin_pausa(hora(3, 30)), 1800)
+        self.assertEqual(segundos_hasta_fin_pausa(hora(4, 0)), 0)
+        self.assertEqual(segundos_hasta_fin_pausa(hora(12, 0)), 0)
+
+    def test_intervalo_por_defecto_es_20_segundos(self):
+        import os
+        import main
+
+        if os.getenv("INTERVALO_SEGUNDOS") is None:
+            self.assertEqual(main.INTERVALO, 20)
 
     def test_enlace_mapa_no_usa_el_mensaje_completo_si_no_reconoce_direccion(self):
         from main import botones_servicio
@@ -427,6 +523,14 @@ class AutoCaducidadTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"Exportar", response.data)
         self.assertIn(b"Importar", response.data)
+
+    def test_health_endpoint_publico_devuelve_ok(self):
+        from main import app
+
+        response = app.test_client().get("/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"ok": True})
 
     def test_limpiar_ruta_dia_borra_servicios_guardados(self):
         from main import guardar_ruta_diaria, limpiar_ruta_dia, obtener_ruta_diaria
