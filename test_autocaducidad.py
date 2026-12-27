@@ -513,6 +513,182 @@ class AutoCaducidadTests(unittest.TestCase):
         self.assertTrue(validado["ok"])
         self.assertEqual(validado["hora_esperada"], ["09:00", "10:00", "11:00"])
 
+    def test_ordenar_por_duracion_visita_primero_lo_mas_cercano(self):
+        from main import ordenar_por_duracion
+
+        # salida y cuatro puntos (en desorden): el mejor circuito es salida -> a -> b -> c -> d
+        puntos = [(0, 0), (6, 8), (4, 0), (0, 5), (8, 3)]  # índices 1..4 = c, a, d, b
+        duraciones = [[((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) ** 0.5 for q in puntos] for p in puntos]
+
+        self.assertEqual(ordenar_por_duracion(duraciones, 4), [1, 3, 0, 2])  # a, b, c, d
+        self.assertEqual(ordenar_por_duracion([[0, 5], [5, 0]], 1), [0])
+        self.assertEqual(ordenar_por_duracion([[0]], 0), [])
+
+    def test_enlaces_google_maps_trocea_en_tramos_de_10_paradas(self):
+        from main import enlaces_google_maps
+
+        paradas = [f"Calle {i}, Valencia" for i in range(1, 24)]
+        enlaces = enlaces_google_maps("Salida 1", paradas)
+
+        self.assertEqual(len(enlaces), 3)
+        self.assertIn("origin=Salida+1", enlaces[0])
+        self.assertIn("destination=Calle+10%2C+Valencia", enlaces[0])
+        self.assertIn("origin=Calle+10%2C+Valencia", enlaces[1])  # cada tramo sale donde acabó el anterior
+        self.assertIn("destination=Calle+23%2C+Valencia", enlaces[2])
+        self.assertEqual(len(enlaces_google_maps("Salida", ["Calle A"])), 1)
+        self.assertNotIn("waypoints", enlaces_google_maps("Salida", ["Calle A"])[0])
+
+    def _ordenar_con_mapa_falso(self, chat_id, coordenadas, **parches):
+        """Ejecuta ordenar_ruta_optima sin red: geolocalización y carreteras simuladas con coordenadas dadas."""
+        import route_core
+        from main import ordenar_ruta_optima
+
+        def geo(reg, pause=True):
+            xy = coordenadas.get(reg["expediente"])
+            return ({"lat": xy[0], "lon": xy[1], "resultado": "x", "consulta_usada": "q", "proveedor": "t"}, None) if xy else (None, "sin coincidencia")
+
+        def matriz(coords):
+            d = [[abs(a[0] - b[0]) * 1000 + abs(a[1] - b[1]) * 1000 for b in coords] for a in coords]
+            return d, d
+
+        with patch.dict("main.GEOCACHE", {}, clear=True), \
+                patch.object(route_core, "geocodificar_orden", geo), \
+                patch.object(route_core, "matriz_carretara", matriz), \
+                patch.object(route_core, "LAT_SALIDA", 0.0), patch.object(route_core, "LON_SALIDA", 0.0):
+            return ordenar_ruta_optima(chat_id, **parches)
+
+    def test_ordenar_ruta_desde_la_web_guarda_el_orden_y_manda_no_localizados_al_final(self):
+        from main import obtener_ruta_diaria
+
+        chat_id = "ordenar_web_test"
+        servicios = {
+            "16000001": "C/Lejos 1 46001-VALENCIA",
+            "16000002": "C/Cerca 2 46001-VALENCIA",
+            "16000003": "C/Perdida 3 46001-VALENCIA",
+            "16000004": "C/Media 4 46001-VALENCIA",
+        }
+        coordenadas = {"16000001": (2.0, 2.0), "16000002": (1.0, 0.0), "16000004": (0.0, 3.0)}
+        with patch("main.homeserve") as hs, patch("main.parsear_servicios_texto", return_value=servicios):
+            hs._get_con_relogin.return_value = Mock(text="")
+            res = self._ordenar_con_mapa_falso(chat_id, coordenadas)
+
+        self.assertEqual(res["fuente"], "web")
+        self.assertEqual([r["sid"] for r in res["ruta"]], ["16000002", "16000001", "16000004", "16000003"])
+        self.assertEqual([r["sid"] for r in res["no_localizados"]], ["16000003"])
+        self.assertAlmostEqual(res["km"], 7.0, places=3)
+        guardadas = obtener_ruta_diaria(chat_id)
+        self.assertEqual([(f["sid"], f["orden"]) for f in guardadas],
+                         [("16000002", 0), ("16000001", 1), ("16000004", 2), ("16000003", 3)])
+        self.assertEqual(len(res["enlaces"]), 1)
+
+    def test_ordenar_ruta_con_servicios_pendientes_reordena_esos_y_respeta_completados(self):
+        from main import completar_ruta_diaria, guardar_ruta_diaria, obtener_ruta_diaria
+
+        chat_id = "ordenar_ruta_existente_test"
+        fecha = datetime.now().date().isoformat()
+        guardar_ruta_diaria(chat_id, "16000011", "C/Lejos 1 46001-VALENCIA", fecha=fecha, orden=0)
+        guardar_ruta_diaria(chat_id, "16000012", "C/Cerca 2 46001-VALENCIA", fecha=fecha, orden=1)
+        guardar_ruta_diaria(chat_id, "16000013", "C/Hecha 3 46001-VALENCIA", fecha=fecha, orden=2)
+        completar_ruta_diaria(chat_id, "16000013", fecha=fecha)
+        coordenadas = {"16000011": (5.0, 0.0), "16000012": (1.0, 0.0), "16000013": (2.0, 0.0)}
+
+        with patch("main.homeserve") as hs:
+            res = self._ordenar_con_mapa_falso(chat_id, coordenadas, fecha=fecha)
+            hs._get_con_relogin.assert_not_called()  # había ruta: no se vuelve a la web
+
+        self.assertEqual(res["fuente"], "ruta")
+        self.assertEqual([r["sid"] for r in res["ruta"]], ["16000012", "16000011"])
+        filas = {f["sid"]: f for f in obtener_ruta_diaria(chat_id, fecha)}
+        self.assertEqual((filas["16000012"]["orden"], filas["16000011"]["orden"]), (0, 1))
+        self.assertTrue(filas["16000013"]["completado"])  # lo completado sigue completado
+
+    def test_ordenar_ruta_no_vuelve_a_meter_desde_la_web_lo_ya_completado(self):
+        from main import completar_ruta_diaria, guardar_ruta_diaria, obtener_ruta_diaria
+
+        chat_id = "ordenar_web_completados_test"
+        fecha = datetime.now().date().isoformat()
+        guardar_ruta_diaria(chat_id, "16000021", "C/Hecha 1 46001-VALENCIA", fecha=fecha, orden=0)
+        completar_ruta_diaria(chat_id, "16000021", fecha=fecha)
+        servicios = {"16000021": "C/Hecha 1 46001-VALENCIA", "16000022": "C/Nueva 2 46001-VALENCIA"}
+        coordenadas = {"16000021": (1.0, 0.0), "16000022": (2.0, 0.0)}
+
+        with patch("main.homeserve") as hs, patch("main.parsear_servicios_texto", return_value=servicios):
+            hs._get_con_relogin.return_value = Mock(text="")
+            res = self._ordenar_con_mapa_falso(chat_id, coordenadas, fecha=fecha)
+
+        self.assertEqual([r["sid"] for r in res["ruta"]], ["16000022"])
+        activos = [f["sid"] for f in obtener_ruta_diaria(chat_id, fecha) if not f["completado"]]
+        self.assertEqual(activos, ["16000022"])
+
+    def test_ordenar_ruta_sin_servicios_devuelve_none_y_sin_localizar_ninguno_falla_sin_tocar_nada(self):
+        from main import guardar_ruta_diaria, obtener_ruta_diaria
+
+        with patch("main.homeserve") as hs, patch("main.parsear_servicios_texto", return_value={}):
+            hs._get_con_relogin.return_value = Mock(text="")
+            self.assertIsNone(self._ordenar_con_mapa_falso("ordenar_vacio_test", {}))
+
+        chat_id = "ordenar_sin_coordenadas_test"
+        fecha = datetime.now().date().isoformat()
+        guardar_ruta_diaria(chat_id, "16000031", "C/Perdida 1 46001-VALENCIA", fecha=fecha, orden=7)
+        with self.assertRaises(RuntimeError):
+            self._ordenar_con_mapa_falso(chat_id, {}, fecha=fecha)
+        self.assertEqual(obtener_ruta_diaria(chat_id, fecha)[0]["orden"], 7)
+
+    def test_botones_ordenar_ruta_aparecen_en_el_menu_de_ruta_y_lanzan_el_proceso(self):
+        from main import ORDENANDO_RUTA, app
+
+        client = app.test_client()
+        chat = "chat-ordenar-test"
+
+        def pulsar(data):
+            return client.post(
+                "/telegram_webhook",
+                json={"callback_query": {"id": "cb", "data": data, "message": {"message_id": 5, "chat": {"id": chat}}}},
+            )
+
+        with patch("main.tg_answer"), patch("main.guardar_usuario"), patch("main.tg_edit") as tg_edit:
+            self.assertEqual(pulsar("RUTA_DEL_DIA").status_code, 200)
+        self.assertIn("ORDENAR_RUTA", str(tg_edit.call_args.args[3]))
+
+        ORDENANDO_RUTA.discard(chat)
+        with patch("main.tg_answer"), patch("main.guardar_usuario"), patch("main.tg_edit") as tg_edit, \
+                patch("main.threading.Thread") as hilo:
+            self.assertEqual(pulsar("ORDENAR_RUTA").status_code, 200)
+            self.assertEqual(pulsar("ORDENAR_RUTA").status_code, 200)  # segunda pulsación: ya está en marcha
+        self.assertEqual(hilo.call_count, 1)
+        hilo.return_value.start.assert_called_once()
+        self.assertEqual(tg_edit.call_count, 1)
+        self.assertIn("Ordenando", tg_edit.call_args.args[2])
+        ORDENANDO_RUTA.discard(chat)
+
+    def test_ordenar_ruta_y_avisar_manda_resumen_con_mapa_y_libera_el_candado(self):
+        from main import ORDENANDO_RUTA, ordenar_ruta_y_avisar
+
+        chat = "chat-avisar-test"
+        ORDENANDO_RUTA.add(chat)
+        res = {
+            "fuente": "web", "km": 12.34, "minutos": 45.6, "origen": "Salida <1>",
+            "ruta": [{"sid": "16000041", "texto": "C/Uno 1 & 2 46001-VALENCIA"}, {"sid": "16000042", "texto": "C/Dos 2 46001-VALENCIA"}],
+            "no_localizados": [{"sid": "16000042", "texto": "C/Dos 2 46001-VALENCIA"}],
+            "enlaces": ["https://www.google.com/maps/dir/?api=1&origin=a&destination=b"],
+        }
+        with patch("main.ordenar_ruta_optima", return_value=res), patch("main.tg_edit") as tg_edit:
+            ordenar_ruta_y_avisar(chat, 9, "2026-12-16")
+
+        texto, teclado = tg_edit.call_args.args[2], tg_edit.call_args.args[3]
+        self.assertIn("12.3 km", texto)
+        self.assertIn("45 min", texto)
+        self.assertIn("&amp;", texto)  # el HTML de las direcciones va escapado
+        self.assertIn("No pude localizar", texto)
+        self.assertEqual(teclado["inline_keyboard"][0][0]["url"], res["enlaces"][0])
+        self.assertNotIn(chat, ORDENANDO_RUTA)
+
+        ORDENANDO_RUTA.add(chat)
+        with patch("main.ordenar_ruta_optima", side_effect=RuntimeError("sin red")), patch("main.tg_edit") as tg_edit:
+            ordenar_ruta_y_avisar(chat, 9, "2026-12-16")
+        self.assertIn("No se pudo ordenar la ruta: sin red", tg_edit.call_args.args[2])
+        self.assertNotIn(chat, ORDENANDO_RUTA)
+
     def test_panel_nube_muestra_botones_exportar_importar(self):
         from main import app
 

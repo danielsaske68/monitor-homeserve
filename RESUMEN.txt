@@ -1,0 +1,28 @@
+ARCHIVOS (mismas rutas): main.py (cambiado), requirements.txt (cambiado), test_autocaducidad.py (cambiado),
+route_core.py (NUEVO, va en la raiz junto a main.py)
+Base: tu zip monitor-homeserve_d2588e.zip (identico a mi ultima entrega: 0 diferencias antes de empezar).
+
+CAMBIO UNICO - Boton "🧭 Ordenar ruta" en la Ruta del dia
+Donde: en el menu de Ruta del dia, en una fila nueva justo debajo de Exportar/Importar (menu vacio) y debajo de
+Ajustar fecha/Limpiar ruta (menu con servicios, tambien tras subir/bajar/borrar).
+Que hace al pulsarlo (equivale a exportar + ordenar + importar, todo en uno):
+ 1. Coge los servicios pendientes de la ruta; si no hay ninguno, los servicios en curso de la web.
+    Nunca vuelve a meter los que ya marcaste como completados (✅).
+ 2. Localiza cada direccion (Nominatim y Photon) y calcula tiempos por carretera (OSRM).
+ 3. Ordena con la misma funcion de tu bot (OR-Tools, ordenar_por_duracion), saliendo de Carrer de Bernat Descoll, 63.
+ 4. Guarda la ruta YA ordenada (09:00, 10:00... segun el orden) y te manda el resumen: km, minutos, lista y
+    boton(es) de Google Maps (si hay mas de 10 paradas, un boton por tramo).
+ 5. Las direcciones que no se localizan NO se pierden: van al final y te avisa de cuales.
+Se ejecuta en segundo plano (localizar tarda ~1 s por direccion) para no bloquear el monitor ni el webhook.
+Sacado de Orden_Rutas: ordenar_por_duracion (bot.py) y limpiar_orden / geocodificar_orden / matriz_carretara
+(route_core.py). No se ha traido: optimizar_orden (la otra funcion de orden, no usada), GPX, cambiar punto de salida.
+Sin cambios de base de datos (usa ruta_diaria): no hay migracion nueva. No se toca la IA. No se toca el monitor,
+el forzar aceptar ni la pausa nocturna.
+requirements.txt: añadidos geopy y ortools. ortools y geopy se importan solo al pulsar el boton: si fallaran en
+el servidor, el monitor sigue funcionando y el boton avisa del error.
+
+PROBADO: 62 tests OK (6 ejecuciones seguidas), con ortools y geopy instalados en un entorno limpio con tu
+requirements.txt (instalan sin conflictos; ortools tiene version para Python 3.14). Probados: el orden con
+geometrias reales, completados, ruta vacia, fallo sin direcciones, botones del menu y mensaje final.
+NO PROBADO (no hay red desde mi entorno): geolocalizacion real (Nominatim/Photon), OSRM real, Telegram real,
+la instalacion en Render. Calidad real de la geolocalizacion con tus direcciones: pruebalo con una ruta real.

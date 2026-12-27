@@ -4,3 +4,5 @@ beautifulsoup4==4.12.2
 python-dotenv==1.0.1
 gunicorn==21.2.0
 psycopg[binary]>=3.2,<4
+geopy>=2.3.0
+ortools>=9.6.0

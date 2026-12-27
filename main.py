@@ -7,6 +7,7 @@ import requests
 import sqlite3
 from io import BytesIO
 from urllib.parse import quote_plus
+from html import escape as esc_html
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -903,6 +904,176 @@ def importar_ruta_desde_texto(chat_id, texto, fecha=None):
         count += 1
 
     return count
+
+
+# =========================================================
+# ORDENAR RUTA (geolocaliza, ordena por carretera y la deja guardada, lista como si la importaras)
+# =========================================================
+RUTA_PARADAS_POR_ENLACE = 10  # paradas por enlace de Google Maps (9 intermedias + destino)
+ORDENANDO_RUTA = set()
+GEOCACHE = {}  # dirección -> coordenadas, para no volver a geolocalizar lo ya visto
+
+
+def ordenar_por_duracion(duraciones, cantidad):
+    """Orden óptimo de visita (índices 0..cantidad-1) a partir de la matriz de tiempos; el punto 0 es la salida."""
+    if cantidad <= 1:
+        return list(range(cantidad))
+
+    from ortools.constraint_solver import pywrapcp, routing_enums_pb2
+
+    matrix = [[int(val * 1000) if val is not None else 99999999 for val in fila] for fila in duraciones]
+
+    manager = pywrapcp.RoutingIndexManager(len(matrix), 1, 0)
+    routing = pywrapcp.RoutingModel(manager)
+
+    def distance_callback(from_index, to_index):
+        return matrix[manager.IndexToNode(from_index)][manager.IndexToNode(to_index)]
+
+    transit_callback_index = routing.RegisterTransitCallback(distance_callback)
+    routing.SetArcCostEvaluatorOfAllVehicles(transit_callback_index)
+
+    search_parameters = pywrapcp.DefaultRoutingSearchParameters()
+    search_parameters.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.SAVINGS
+
+    solution = routing.SolveWithParameters(search_parameters)
+    if not solution:
+        return list(range(cantidad))
+
+    index = routing.Start(0)
+    orden = []
+    while not routing.IsEnd(index):
+        nodo = manager.IndexToNode(index)
+        if nodo != 0:
+            orden.append(nodo - 1)
+        index = solution.Value(routing.NextVar(index))
+
+    if len(orden) > 1:
+        # el circuito se puede recorrer en los dos sentidos: se empieza por el extremo más cercano a la salida
+        primera = duraciones[0][orden[0] + 1] or 0
+        ultima = duraciones[0][orden[-1] + 1] or 0
+        if primera > ultima:
+            orden.reverse()
+
+    return orden
+
+
+def enlaces_google_maps(origen, paradas):
+    """Enlaces de Google Maps por tramos (cada enlace admite pocas paradas); cada tramo sale donde acaba el anterior."""
+    enlaces = []
+    inicio = origen
+    for i in range(0, len(paradas), RUTA_PARADAS_POR_ENLACE):
+        tramo = paradas[i:i + RUTA_PARADAS_POR_ENLACE]
+        url = f"https://www.google.com/maps/dir/?api=1&origin={quote_plus(inicio)}&destination={quote_plus(tramo[-1])}"
+        if len(tramo) > 1:
+            url += "&waypoints=" + "|".join(quote_plus(p) for p in tramo[:-1])
+        enlaces.append(url)
+        inicio = tramo[-1]
+    return enlaces
+
+
+def ordenar_ruta_optima(chat_id, fecha=None):
+    """Ordena la ruta del día por carretera y la guarda ya ordenada (equivale a exportar + ordenar + importar).
+
+    Parte de los servicios pendientes de la ruta; si no hay ninguno, de los servicios en curso de la web.
+    Las direcciones que no se pueden localizar van al final y se avisan; nunca se pierde ningún servicio.
+    Devuelve None si no hay nada que ordenar.
+    """
+    from route_core import LAT_SALIDA, LON_SALIDA, PUNTO_SALIDA, geocodificar_orden, limpiar_orden, matriz_carretara
+
+    fecha = fecha or datetime.now().date().isoformat()
+    filas = obtener_ruta_diaria(chat_id, fecha)
+    completados = {str(f["sid"]) for f in filas if f.get("completado")}
+    items = [(str(f["sid"]), str(f["direccion"])) for f in filas if not f.get("completado")]
+    fuente = "ruta"
+    if not items:
+        fuente = "web"
+        r = homeserve._get_con_relogin(SERVICIOS_CURSO_URL, timeout=15)
+        r.encoding = "latin-1"
+        servicios = parsear_servicios_texto(r.text) or {}
+        items = [(str(sid), re.sub(r"\s+", " ", str(t)).strip()) for sid, t in servicios.items()
+                 if str(sid) not in completados and str(t or "").strip()]
+    if not items:
+        return None
+
+    localizados, no_localizados = [], []
+    for sid, texto in items:
+        geo = None
+        reg = {"calle": texto, "municipio": ""}
+        try:
+            reg = limpiar_orden(f"{sid}|{texto}")
+            geo = GEOCACHE.get(reg["direccion_busqueda"])
+            if geo is None:
+                geo, _ = geocodificar_orden(reg, pause=True)  # pausa de 1 s: respeta el límite de Nominatim
+                if geo:
+                    GEOCACHE[reg["direccion_busqueda"]] = geo
+            reg.update(geo or {})
+        except Exception as exc:
+            logger.warning("Ordenar ruta: no se pudo procesar %s: %s", sid, exc)
+            geo = None
+        reg["sid"], reg["texto"] = sid, texto
+        (localizados if geo else no_localizados).append(reg)
+
+    if not localizados:
+        raise RuntimeError("no se pudo localizar ninguna de las direcciones")
+
+    coords = [(LAT_SALIDA, LON_SALIDA)] + [(x["lat"], x["lon"]) for x in localizados]
+    distancias, duraciones = matriz_carretara(coords)
+    orden_idx = ordenar_por_duracion(duraciones, len(localizados))
+    ruta = [localizados[i] for i in orden_idx]
+
+    previos = [0] + [i + 1 for i in orden_idx[:-1]]
+    km = sum((distancias[a][i + 1] or 0) for a, i in zip(previos, orden_idx)) / 1000
+    minutos = sum((duraciones[a][i + 1] or 0) for a, i in zip(previos, orden_idx)) / 60
+
+    final = ruta + no_localizados
+    for idx, reg in enumerate(final):
+        guardar_ruta_diaria(chat_id, reg["sid"], reg["texto"], fecha=fecha, orden=idx)
+
+    paradas_mapa = [f"{p.get('calle', '')}, {p.get('municipio', '')}" for p in ruta]
+    return {
+        "fuente": fuente,
+        "ruta": final,
+        "no_localizados": no_localizados,
+        "km": km,
+        "minutos": minutos,
+        "origen": PUNTO_SALIDA,
+        "enlaces": enlaces_google_maps(PUNTO_SALIDA, paradas_mapa),
+    }
+
+
+def ordenar_ruta_y_avisar(chat, msg_id, fecha):
+    """Se ejecuta en segundo plano (localizar direcciones tarda) y avisa por Telegram al terminar."""
+    volver = {"inline_keyboard": [[{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]}
+    try:
+        res = ordenar_ruta_optima(chat, fecha)
+        if not res:
+            tg_edit(chat, msg_id, "❌ No hay servicios para ordenar. Exporta o importa la ruta primero.", volver)
+            return
+        lineas = []
+        for i, reg in enumerate(res["ruta"][:30], start=1):
+            lineas.append(f"{i}. <code>{esc_html(reg['sid'])}</code> {esc_html(str(reg['texto'])[:90])}")
+        if len(res["ruta"]) > 30:
+            lineas.append(f"… y {len(res['ruta']) - 30} más")
+        texto = (
+            "🧭 <b>Ruta ordenada y guardada</b>\n"
+            f"🏁 Salida: {esc_html(res['origen'])}\n"
+            f"📦 {len(res['ruta'])} servicios · 🚗 {res['km']:.1f} km · ⏱️ {int(res['minutos'])} min\n\n"
+            + "\n".join(lineas)
+        )
+        if res["no_localizados"]:
+            ids = ", ".join(esc_html(r["sid"]) for r in res["no_localizados"])
+            texto += f"\n\n⚠️ No pude localizar la dirección de: {ids}. Quedan al final, revísalas."
+        botones_ruta = []
+        for n, url in enumerate(res["enlaces"], start=1):
+            etiqueta = "🗺️ Abrir en Google Maps" if len(res["enlaces"]) == 1 else f"🗺️ Google Maps · tramo {n}"
+            botones_ruta.append([{"text": etiqueta, "url": url}])
+        botones_ruta.append([{"text": "🧭 Ver ruta", "callback_data": "RUTA_DEL_DIA"}])
+        tg_edit(chat, msg_id, texto, {"inline_keyboard": botones_ruta})
+    except Exception as exc:
+        logger.error("Error al ordenar la ruta: %s", exc)
+        tg_edit(chat, msg_id, f"❌ No se pudo ordenar la ruta: {esc_html(str(exc))}", volver)
+    finally:
+        ORDENANDO_RUTA.discard(chat)
 
 
 def generar_ruta_dia(chat_id, servicios=None, refrescar=False):
@@ -2335,6 +2506,7 @@ def webhook():
                     "🧭 <b>Ruta del día</b>\n\nPulsa <b>Exportar</b> para sacar los servicios activos de la web y luego importa la lista ordenada.",
                     {"inline_keyboard": [
                         [{"text": "📤 Exportar", "callback_data": "EXPORTAR_RUTA"}, {"text": "📥 Importar", "callback_data": "IMPORTAR_RUTA"}],
+                        [{"text": "🧭 Ordenar ruta", "callback_data": "ORDENAR_RUTA"}],
                         [{"text": "⬅️ Volver", "callback_data": "BACK_MENU"}]
                     ]}
                 )
@@ -2359,6 +2531,7 @@ def webhook():
                 {"text": "📅 Ajustar fecha", "callback_data": "AJUSTAR_RUTA"},
                 {"text": "🧹 Limpiar ruta", "callback_data": "LIMPIAR_RUTA"}
             ])
+            kb["inline_keyboard"].append([{"text": "🧭 Ordenar ruta", "callback_data": "ORDENAR_RUTA"}])
             kb["inline_keyboard"].append([
                 {"text": "⬅️ Volver", "callback_data": "BACK_MENU"}
             ])
@@ -2384,6 +2557,7 @@ def webhook():
                     {"text": "✅", "callback_data": f"RUTA_CHECK_{s}"}
                 ])
             kb["inline_keyboard"].append([{"text": "📅 Ajustar fecha", "callback_data": "AJUSTAR_RUTA"}, {"text": "🧹 Limpiar ruta", "callback_data": "LIMPIAR_RUTA"}])
+            kb["inline_keyboard"].append([{"text": "🧭 Ordenar ruta", "callback_data": "ORDENAR_RUTA"}])
             kb["inline_keyboard"].append([{"text": "⬅️ Volver", "callback_data": "BACK_MENU"}])
             tg_edit(chat, msg_id, texto, kb)
 
@@ -2407,6 +2581,7 @@ def webhook():
                     {"text": "✅", "callback_data": f"RUTA_CHECK_{s}"}
                 ])
             kb["inline_keyboard"].append([{"text": "📅 Ajustar fecha", "callback_data": "AJUSTAR_RUTA"}, {"text": "🧹 Limpiar ruta", "callback_data": "LIMPIAR_RUTA"}])
+            kb["inline_keyboard"].append([{"text": "🧭 Ordenar ruta", "callback_data": "ORDENAR_RUTA"}])
             kb["inline_keyboard"].append([{"text": "⬅️ Volver", "callback_data": "BACK_MENU"}])
             tg_edit(chat, msg_id, texto, kb)
 
@@ -2431,9 +2606,10 @@ def webhook():
                 ])
             if not rows:
                 texto = "🧭 <b>Ruta del día vacía o completada.</b>"
-                kb = {"inline_keyboard": [[{"text": "📤 Exportar", "callback_data": "EXPORTAR_RUTA"}, {"text": "📥 Importar", "callback_data": "IMPORTAR_RUTA"}], [{"text": "⬅️ Volver", "callback_data": "BACK_MENU"}]]}
+                kb = {"inline_keyboard": [[{"text": "📤 Exportar", "callback_data": "EXPORTAR_RUTA"}, {"text": "📥 Importar", "callback_data": "IMPORTAR_RUTA"}], [{"text": "🧭 Ordenar ruta", "callback_data": "ORDENAR_RUTA"}], [{"text": "⬅️ Volver", "callback_data": "BACK_MENU"}]]}
             else:
                 kb["inline_keyboard"].append([{"text": "📅 Ajustar fecha", "callback_data": "AJUSTAR_RUTA"}, {"text": "🧹 Limpiar ruta", "callback_data": "LIMPIAR_RUTA"}])
+                kb["inline_keyboard"].append([{"text": "🧭 Ordenar ruta", "callback_data": "ORDENAR_RUTA"}])
                 kb["inline_keyboard"].append([{"text": "⬅️ Volver", "callback_data": "BACK_MENU"}])
             tg_edit(chat, msg_id, texto, kb)
 
@@ -2498,6 +2674,17 @@ def webhook():
         elif action == "IMPORTAR_RUTA":
             IMPORTAR_STATE[chat] = {"msg_id": msg_id}
             tg_edit(chat, msg_id, "📥 Envíame la lista ordenada de direcciones para importarla a la ruta del día.\n\nRegla: una dirección por línea y sin texto extra.", {"inline_keyboard": [[{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]})
+
+        elif action == "ORDENAR_RUTA":
+            if chat not in ORDENANDO_RUTA:  # si ya está en marcha, el mensaje "Ordenando…" sigue en pantalla
+                ORDENANDO_RUTA.add(chat)
+                fecha_actual = RUTA_FECHA_STATE.get(chat, datetime.now().date().isoformat())
+                tg_edit(
+                    chat, msg_id,
+                    "⏳ <b>Ordenando la ruta…</b>\nLocalizando direcciones y calculando el mejor orden. Puede tardar un minuto; te aviso al terminar.",
+                    {"inline_keyboard": [[{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]},
+                )
+                threading.Thread(target=ordenar_ruta_y_avisar, args=(chat, msg_id, fecha_actual), daemon=True).start()
 
         elif action.startswith("RUTA_TEL_"):
             try:
