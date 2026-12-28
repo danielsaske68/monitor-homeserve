@@ -923,6 +923,15 @@ class RutaHorasYOrdenTests(unittest.TestCase):
         import main
         self.m = main
         main.init_db()
+        for nombre in ("precargar_citas", "preparar_direcciones"):
+            p = patch(f"main.{nombre}")
+            p.start()
+            self.addCleanup(p.stop)
+        main.GEOCACHE.clear()
+        main.GEO_FALLOS.clear()
+        with main.get_db() as conn:
+            conn.execute("DELETE FROM geocache")
+            conn.commit()
         main.RUTA_FECHA_STATE.pop(self.CHAT, None)
         main.limpiar_ruta_dia(self.CHAT)
         main.importar_ruta_desde_texto(self.CHAT, "16000001|Calle A 1\n16000002|Calle B 2")
@@ -975,6 +984,13 @@ class RutaHorasYOrdenTests(unittest.TestCase):
             res = self.m.ordenar_lista_texto(pegado)
         self.assertEqual(self.m.importar_ruta_desde_texto(self.CHAT, "\n".join(res["lineas"])), 2)
         self.assertEqual(self.horas(), {"16000012": 9, "16000011": 10})
+
+    def test_direccion_ya_localizada_no_se_vuelve_a_buscar(self):
+        with patch("route_core.geocodificar_orden", return_value=({"lat": 1.0, "lon": 2.0}, None)) as buscar:
+            self.m.localizar_linea("16000021|CALLE TRES 3 46001 - VALENCIA")
+            _, geo = self.m.localizar_linea("16000021|CALLE TRES 3 46001 - VALENCIA")
+        self.assertEqual(buscar.call_count, 1)
+        self.assertEqual(geo["lat"], 1.0)
 
     def test_ordenar_devuelve_las_lineas_pegadas_sin_tocar_la_ruta(self):
         lineas = "16000011|CALLE UNO 1 46001 - VALENCIA\n16000012|CALLE DOS 2 46001 - VALENCIA"

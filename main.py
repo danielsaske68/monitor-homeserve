@@ -507,6 +507,13 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS geocache (
+                direccion TEXT PRIMARY KEY,
+                lat DOUBLE PRECISION,
+                lon DOUBLE PRECISION
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS ruta_diaria (
                 chat_id TEXT,
                 sid TEXT,
@@ -1026,36 +1033,93 @@ def enlaces_google_maps(origen, paradas):
     return enlaces
 
 
-def ordenar_lista_texto(texto):
+GEO_LOCK = threading.Lock()
+GEO_FALLOS = {}  # dirección no encontrada -> cuándo; no se repite la búsqueda en 1 hora
+
+
+def separar_lineas(texto):
+    # como en Importar: una por línea, o varias "ID|dirección" seguidas en la misma línea
+    return [l.strip() for l in re.split(r"[\r\n]+|\s+(?=\d{7,8}\s*\|)", str(texto or "")) if l.strip()]
+
+
+def leer_geo(clave):
+    if clave not in GEOCACHE:
+        try:
+            with get_db() as conn:
+                fila = conn.execute("SELECT lat, lon FROM geocache WHERE direccion=?", (clave,)).fetchone()
+            if fila:
+                GEOCACHE[clave] = {"lat": float(fila["lat"]), "lon": float(fila["lon"])}
+        except Exception as exc:
+            logger.warning("No se pudo leer la dirección guardada: %s", exc)
+    return GEOCACHE.get(clave)
+
+
+def guardar_geo(clave, geo):
+    GEOCACHE[clave] = geo
+    try:
+        with get_db() as conn:
+            conn.execute("INSERT INTO geocache (direccion, lat, lon) VALUES (?, ?, ?) ON CONFLICT(direccion) DO NOTHING",
+                         (clave, geo["lat"], geo["lon"]))
+            conn.commit()
+    except Exception as exc:
+        logger.warning("No se pudo guardar la dirección: %s", exc)
+
+
+def localizar_linea(linea):
+    """Devuelve (registro, coordenadas o None) para una línea "ID|dirección"."""
+    from route_core import geocodificar_orden, limpiar_orden
+
+    reg = {"calle": linea, "municipio": ""}
+    geo = None
+    try:
+        # mismos separadores que Importar; para localizar se quita el número, la línea se devuelve intacta
+        reg = limpiar_orden(re.sub(r"^(\d{7,8})(?:\s*[|\-–—:]\s*|\s+)", r"\1|", linea))
+        clave = reg["direccion_busqueda"]
+        with GEO_LOCK:  # así no se busca dos veces a la vez la misma dirección
+            geo = leer_geo(clave)
+            if geo is None and time.monotonic() - GEO_FALLOS.get(clave, -3600) >= 3600:
+                geo, _ = geocodificar_orden(reg, pause=True)
+                if geo:
+                    guardar_geo(clave, geo)
+                else:
+                    GEO_FALLOS[clave] = time.monotonic()
+        reg.update(geo or {})
+    except Exception as exc:
+        logger.warning("Ordenar ruta: no se pudo procesar %s: %s", linea, exc)
+        geo = None
+    return reg, geo
+
+
+def preparar_direcciones(texto):
+    """Localiza en segundo plano lo exportado, para que Ordenar ruta lo tenga ya listo."""
+    lineas = separar_lineas(texto)
+
+    def preparar():
+        for linea in lineas:
+            localizar_linea(linea)
+            time.sleep(0.05)  # deja pasar a una ordenación que esté esperando
+
+    threading.Thread(target=preparar, daemon=True).start()
+
+
+def ordenar_lista_texto(texto, progreso=None):
     """Ordena por carretera las líneas pegadas ("ID|dirección") y las devuelve tal cual, sin guardar nada.
 
     Las que no se pueden localizar van al final y se avisan. Devuelve None si no hay líneas.
     """
-    # como en Importar: una por línea, o varias "ID|dirección" seguidas en la misma línea
-    lineas = [l.strip() for l in re.split(r"[\r\n]+|\s+(?=\d{7,8}\s*\|)", str(texto or "")) if l.strip()]
+    lineas = separar_lineas(texto)
     if not lineas:
         return None
 
-    from route_core import LAT_SALIDA, LON_SALIDA, PUNTO_SALIDA, geocodificar_orden, limpiar_orden, matriz_carretara
+    from route_core import LAT_SALIDA, LON_SALIDA, PUNTO_SALIDA, matriz_carretara
 
     localizados, no_localizados = [], []
-    for linea in lineas:
-        geo = None
-        reg = {"calle": linea, "municipio": ""}
-        try:
-            # mismos separadores que Importar; para localizar se quita el número, la línea se devuelve intacta
-            reg = limpiar_orden(re.sub(r"^(\d{7,8})(?:\s*[|\-–—:]\s*|\s+)", r"\1|", linea))
-            geo = GEOCACHE.get(reg["direccion_busqueda"])
-            if geo is None:
-                geo, _ = geocodificar_orden(reg, pause=True)  # pausa de 1 s: respeta el límite de Nominatim
-                if geo:
-                    GEOCACHE[reg["direccion_busqueda"]] = geo
-            reg.update(geo or {})
-        except Exception as exc:
-            logger.warning("Ordenar ruta: no se pudo procesar %s: %s", linea, exc)
-            geo = None
+    for n, linea in enumerate(lineas, start=1):
+        reg, geo = localizar_linea(linea)
         reg["linea"] = linea
         (localizados if geo else no_localizados).append(reg)
+        if progreso:
+            progreso(n, len(lineas))
 
     if not localizados:
         raise RuntimeError("no se pudo localizar ninguna de las direcciones")
@@ -1083,7 +1147,14 @@ def ordenar_ruta_y_avisar(chat, msg_id, texto):
     """Se ejecuta en segundo plano (localizar direcciones tarda) y avisa por Telegram al terminar."""
     volver = {"inline_keyboard": [[{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]}
     try:
-        res = ordenar_lista_texto(texto)
+        ultimo = [time.monotonic()]
+
+        def progreso(n, total):
+            if time.monotonic() - ultimo[0] >= 3:  # sin saturar a Telegram
+                ultimo[0] = time.monotonic()
+                tg_edit(chat, msg_id, f"⏳ <b>Ordenando la ruta…</b>\nDirección {n} de {total}")
+
+        res = ordenar_lista_texto(texto, progreso)
         if not res:
             tg_edit(chat, msg_id, "❌ No he recibido ninguna dirección.", volver)
             return
@@ -1123,6 +1194,7 @@ def vista_ruta(chat, titulo="🧭 <b>Ruta del día</b>"):
             volver,
         ]}
 
+    precargar_citas([r["sid"] for r in rows])
     filas = []
     for row in rows:
         sid = str(row["sid"])
@@ -1241,7 +1313,8 @@ def construir_mensaje_cita(direccion, hora_texto, fecha_texto=None):
 
 
 CACHE_CITA = {}
-CACHE_CITA_SEGUNDOS = 600
+CACHE_CITA_SEGUNDOS = 6 * 3600
+PRECARGA_CITAS = threading.Lock()
 
 
 def datos_cita(sid):
@@ -1252,6 +1325,25 @@ def datos_cita(sid):
     if resultado[0].get("TELEFONOS"):
         CACHE_CITA[str(sid)] = (time.monotonic(), resultado)
     return resultado
+
+
+def precargar_citas(sids):
+    """Deja en memoria los datos de la ruta para que ⬅️ ➡️ respondan sin esperar a HomeServe."""
+    pendientes = [s for s in map(str, sids) if not s.startswith("RUTA_") and s not in CACHE_CITA]
+    if not pendientes or not PRECARGA_CITAS.acquire(blocking=False):
+        return
+
+    def cargar():
+        try:
+            for sid in pendientes:
+                try:
+                    datos_cita(sid)
+                except Exception as exc:
+                    logger.warning("No se pudieron precargar los datos de %s: %s", sid, exc)
+        finally:
+            PRECARGA_CITAS.release()
+
+    threading.Thread(target=cargar, daemon=True).start()
 
 
 def extraer_numeros_telefono(telefonos):
@@ -2677,6 +2769,7 @@ def webhook():
                 tg_edit(chat, msg_id, "❌ No hay direcciones para exportar.", {"inline_keyboard": [[{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]})
                 return jsonify(ok=True)
                 
+            preparar_direcciones(texto)
             tg_edit(chat, msg_id, f"📤 <b>Direcciones exportadas</b>\n👇 Toca para copiar y pégalo en Ordenar ruta:\n<pre>{esc_html(texto)}</pre>", {"inline_keyboard": [[{"text": "🧭 Ordenar ruta", "callback_data": "ORDENAR_RUTA"}], [{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]})
 
         elif action == "IMPORTAR_RUTA":

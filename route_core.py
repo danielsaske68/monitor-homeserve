@@ -3,6 +3,7 @@
 Limpia la línea "ID|dirección", la geolocaliza (Nominatim y Photon) y calcula la matriz de tiempos por carretera (OSRM).
 """
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -131,23 +132,28 @@ def _variantes(registro):
 
 
 _ultima_consulta = 0.0
+_turno_lock = threading.Lock()
 
 
 def _esperar_turno():
     """Espera solo lo que falte desde la consulta anterior."""
     global _ultima_consulta
-    falta = _ultima_consulta + 1.05 - time.monotonic()
-    if falta > 0:
-        time.sleep(falta)
-    _ultima_consulta = time.monotonic()
+    with _turno_lock:
+        falta = _ultima_consulta + 1.05 - time.monotonic()
+        if falta > 0:
+            time.sleep(falta)
+        _ultima_consulta = time.monotonic()
 
 
 def geocodificar_orden(registro, pause=True):
     """Prueba Nominatim y Photon. Devuelve coordenadas y consulta ganadora o motivo claro."""
     queries = _variantes(registro)
     errores = []
-    geo = Nominatim(user_agent=USER_AGENT, timeout=12)
+    limite = time.monotonic() + 12  # una dirección rara no puede frenar toda la ruta
+    geo = Nominatim(user_agent=USER_AGENT, timeout=5)
     for q in queries:
+        if time.monotonic() > limite:
+            break
         try:
             if pause: _esperar_turno()  # máximo 1 consulta por segundo a Nominatim
             loc = geo.geocode(q, country_codes="es", exactly_one=True, addressdetails=True)
@@ -158,7 +164,7 @@ def geocodificar_orden(registro, pause=True):
             errores.append(f"Nominatim: {exc}")
         # Photon como segundo proveedor: ayuda con variantes de nombres de calle.
         try:
-            r = requests.get("https://photon.komoot.io/api/", params={"q": q, "limit": 3, "lang": "en"}, timeout=10,
+            r = requests.get("https://photon.komoot.io/api/", params={"q": q, "limit": 3, "lang": "en"}, timeout=5,
                              headers={"User-Agent": USER_AGENT})
             r.raise_for_status()
             features = r.json().get("features", [])
