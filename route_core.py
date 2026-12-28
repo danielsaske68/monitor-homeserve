@@ -130,6 +130,18 @@ def _variantes(registro):
     return list(dict.fromkeys(q for q in queries if q.strip()))
 
 
+_ultima_consulta = 0.0
+
+
+def _esperar_turno():
+    """Espera solo lo que falte desde la consulta anterior."""
+    global _ultima_consulta
+    falta = _ultima_consulta + 1.05 - time.monotonic()
+    if falta > 0:
+        time.sleep(falta)
+    _ultima_consulta = time.monotonic()
+
+
 def geocodificar_orden(registro, pause=True):
     """Prueba Nominatim y Photon. Devuelve coordenadas y consulta ganadora o motivo claro."""
     queries = _variantes(registro)
@@ -137,7 +149,7 @@ def geocodificar_orden(registro, pause=True):
     geo = Nominatim(user_agent=USER_AGENT, timeout=12)
     for q in queries:
         try:
-            if pause: time.sleep(1.05)  # respetar el servicio público de Nominatim
+            if pause: _esperar_turno()  # máximo 1 consulta por segundo a Nominatim
             loc = geo.geocode(q, country_codes="es", exactly_one=True, addressdetails=True)
             if loc:
                 return {"lat": float(loc.latitude), "lon": float(loc.longitude), "resultado": str(loc.address),

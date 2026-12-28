@@ -8,3 +8,7 @@ CAMBIOS (base: tu zip con "Ordenar ruta"). Sube todo a tu repo de Render.
 - Importar acepta "16124583 direccion" sin la barra |.
 - Arreglado: la parada de las 09:00 podia ordenarse al final; el boton de completar fallaba en lineas sin numero.
 Sin cambios de base de datos.
+
+SEGUNDA TANDA: una fila por servicio; ejemplo en Ordenar ruta; velocidad (gunicorn --threads 8,
+conexiones Supabase reutilizadas, telefono con una sola consulta y cache de 10 min, menos esperas al ordenar).
+Subir tambien Procfile y requirements.txt.

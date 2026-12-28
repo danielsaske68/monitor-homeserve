@@ -959,10 +959,13 @@ class RutaHorasYOrdenTests(unittest.TestCase):
 
     def test_cita_con_telefono(self):
         datos = {"TELEFONOS": "600111222 961234567", "DOMICILIO": "C/ A & B", "POBLACION-PROVINCIA": "Paterna"}
-        with patch("main.obtener_datos_servicio", return_value=(datos, "")):
+        with patch("main.obtener_datos_servicio", return_value=(datos, "")) as leer:
+            self.m.CACHE_CITA.clear()
             edit = self.pulsar("RUTA_CITAR_16000001")
         self.assertIn("wa.me/34600111222", str(edit.call_args.args[3]))
         self.assertNotIn([], edit.call_args.args[3]["inline_keyboard"])
+        self.assertEqual(leer.call_count, 1)
+        self.m.CACHE_CITA.clear()
 
     def test_lo_ordenado_se_importa_igual_que_lo_pegado(self):
         pegado = "16000011|CALLE UNO 1 46001 - VALENCIA 16000012|CALLE DOS 2 46001 - VALENCIA"

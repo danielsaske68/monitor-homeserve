@@ -107,8 +107,9 @@ if not SUPABASE_DB_URL:
 
 
 class PostgresConnection:
-    def __init__(self, connection):
+    def __init__(self, connection, pool=None):
         self.connection = connection
+        self.pool = pool
 
     @staticmethod
     def _sql(query):
@@ -127,19 +128,46 @@ class PostgresConnection:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        return self.connection.__exit__(exc_type, exc_value, traceback)
+        if self.pool is None:
+            return self.connection.__exit__(exc_type, exc_value, traceback)
+        try:
+            if exc_type:
+                self.connection.rollback()
+            else:
+                self.connection.commit()
+        finally:
+            self.pool.putconn(self.connection)
+        return None
+
+
+_PG_POOL = None
+_PG_POOL_LOCK = threading.Lock()
+
+
+def _pg_pool():
+    global _PG_POOL
+    with _PG_POOL_LOCK:
+        if _PG_POOL is None:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+
+            _PG_POOL = ConnectionPool(
+                SUPABASE_DB_URL,
+                min_size=1,
+                max_size=8,
+                timeout=15,
+                # prepare_threshold=None: compatible con el pooler de Supabase
+                kwargs={"row_factory": dict_row, "connect_timeout": 10, "prepare_threshold": None},
+                check=ConnectionPool.check_connection,
+                open=True,
+            )
+    return _PG_POOL
+
 
 def get_db():
     if SUPABASE_DB_URL:
-        import psycopg
-        from psycopg.rows import dict_row
-
-        connection = psycopg.connect(
-            SUPABASE_DB_URL,
-            connect_timeout=10,
-            row_factory=dict_row,
-        )
-        return PostgresConnection(connection)
+        pool = _pg_pool()
+        return PostgresConnection(pool.getconn(), pool)
 
     conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.row_factory = sqlite3.Row
@@ -1098,21 +1126,18 @@ def vista_ruta(chat, titulo="🧭 <b>Ruta del día</b>"):
     filas = []
     for row in rows:
         sid = str(row["sid"])
-        hora = f"{hora_de_fila(row):02d}:00"
-        direccion = str(row.get("direccion", ""))
-        etiqueta = f"📞 {hora} · {direccion[:35]}" if sid.startswith("RUTA_") else f"📞 {hora} · {sid} · {direccion[:25]}"
-        filas.append([{"text": etiqueta, "callback_data": f"RUTA_CITAR_{sid}"}])
         filas.append([
-            {"text": "⬆️ +1h", "callback_data": f"RUTA_UP_{sid}"},
-            {"text": "⬇️ -1h", "callback_data": f"RUTA_DOWN_{sid}"},
-            {"text": "✅ Hecho", "callback_data": f"RUTA_CHECK_{sid}"},
-            {"text": "❌ Quitar", "callback_data": f"RUTA_DELSERV_{sid}"},
+            {"text": f"📞 {hora_de_fila(row):02d}:00", "callback_data": f"RUTA_CITAR_{sid}"},
+            {"text": "⬆️", "callback_data": f"RUTA_UP_{sid}"},
+            {"text": "⬇️", "callback_data": f"RUTA_DOWN_{sid}"},
+            {"text": "✅", "callback_data": f"RUTA_CHECK_{sid}"},
+            {"text": "❌", "callback_data": f"RUTA_DELSERV_{sid}"},
         ])
     filas.append([{"text": "🕘 Hora de inicio", "callback_data": "RUTA_INICIO"}])
     filas.append([{"text": "📅 Ajustar fecha", "callback_data": "AJUSTAR_RUTA"},
                   {"text": "🧹 Limpiar ruta", "callback_data": "LIMPIAR_RUTA"}])
     filas.append(volver)
-    texto = f"{titulo}\n<i>📞 citar · ⬆️ una hora más tarde · ⬇️ una hora antes</i>"
+    texto = f"{titulo}\n<i>📞 citar · ⬆️ +1h · ⬇️ -1h · ✅ hecho · ❌ quitar</i>"
     return texto, {"inline_keyboard": filas}
 
 
@@ -1215,13 +1240,27 @@ def construir_mensaje_cita(direccion, hora_texto, fecha_texto=None):
     return f"Hola {saludo}, soy el fontanero del seguro. Le hablo por el servicio que tiene en {direccion} para {fecha_formateada} a las {hora_humana}."
 
 
+CACHE_CITA = {}
+CACHE_CITA_SEGUNDOS = 600
+
+
+def datos_cita(sid):
+    guardado = CACHE_CITA.get(str(sid))
+    if guardado and time.monotonic() - guardado[0] < CACHE_CITA_SEGUNDOS:
+        return guardado[1]
+    resultado = obtener_datos_servicio(sid)
+    if resultado[0].get("TELEFONOS"):
+        CACHE_CITA[str(sid)] = (time.monotonic(), resultado)
+    return resultado
+
+
 def extraer_numeros_telefono(telefonos):
     return re.findall(r"\b\d{9}\b", str(telefonos or ""))
 
 
 def crear_botones_telefono(sid, telefono_idx=0):
     try:
-        datos, _ = obtener_datos_servicio(sid)
+        datos, _ = datos_cita(sid)
         numeros = extraer_numeros_telefono(datos.get("TELEFONOS", ""))
     except Exception:
         numeros = []
@@ -1246,7 +1285,7 @@ def boton_cambiar_numero(sid, telefono_idx=0, total_telefonos=1):
 
 def generar_mensaje_cita_sid(sid, fecha_hora=None, telefono_preferido=None):
     try:
-        datos, _ = obtener_datos_servicio(sid)
+        datos, _ = datos_cita(sid)
     except Exception:
         return None
 
@@ -1279,13 +1318,19 @@ def generar_mensaje_cita_sid(sid, fecha_hora=None, telefono_preferido=None):
     return telefono, mensaje
 
 
+USUARIOS_GUARDADOS = set()
+
+
 def guardar_usuario(chat_id):
+    if str(chat_id) in USUARIOS_GUARDADOS:
+        return
     with get_db() as conn:
         conn.execute(
             "INSERT INTO usuarios (chat_id) VALUES (?) ON CONFLICT(chat_id) DO NOTHING",
             (str(chat_id),),
         )
         conn.commit()
+    USUARIOS_GUARDADOS.add(str(chat_id))
 
 def obtener_usuarios():
     with get_db() as conn:
@@ -1294,6 +1339,7 @@ def obtener_usuarios():
 
 def eliminar_usuario(chat_id):
     with get_db() as conn:
+        USUARIOS_GUARDADOS.discard(str(chat_id))
         conn.execute("DELETE FROM usuarios WHERE chat_id=?", (str(chat_id),))
         conn.commit()
 
@@ -2639,7 +2685,8 @@ def webhook():
 
         elif action == "ORDENAR_RUTA":
             ORDENAR_STATE[chat] = {"msg_id": msg_id}
-            tg_edit(chat, msg_id, "🧭 <b>Ordenar ruta</b>\n\nPega la lista, una línea por servicio:\n<code>16124583|CALLE MAYOR 5 46980 - PATERNA</code>",
+            tg_edit(chat, msg_id, ("🧭 <b>Ordenar ruta</b>\n\nPega tu lista, un servicio por línea.\n\n<b>Ejemplo:</b>\n"
+                     "<pre>16124583|CALLE MAYOR 5 46980 - PATERNA\n16124590|AVENIDA DEL PUERTO 20 46023 - VALENCIA</pre>"),
                     {"inline_keyboard": [[{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]})
 
         elif action.startswith("RUTA_TEL_"):
@@ -2673,7 +2720,7 @@ def webhook():
             fecha_hora = f"{fecha_ruta.strftime('%d/%m/%Y')} {hora_orden:02d}:00"
 
             telefono_idx = WHATSAPP_TEL_STATE.get(chat, {}).get(sid, 0)
-            info = generar_mensaje_cita_sid(sid, fecha_hora, telefono_preferido=extraer_numeros_telefono(obtener_datos_servicio(sid)[0].get("TELEFONOS", ""))[telefono_idx] if extraer_numeros_telefono(obtener_datos_servicio(sid)[0].get("TELEFONOS", "")) else None)
+            info = generar_mensaje_cita_sid(sid, fecha_hora, telefono_preferido=extraer_numeros_telefono(datos_cita(sid)[0].get("TELEFONOS", ""))[telefono_idx] if extraer_numeros_telefono(datos_cita(sid)[0].get("TELEFONOS", "")) else None)
             if not info:
                 tg_edit(chat, msg_id, f"❌ No se pudo preparar la cita para {sid}.", {"inline_keyboard": [[{"text": "⬅️ Volver", "callback_data": "RUTA_DEL_DIA"}]]})
                 return jsonify(ok=True)
@@ -2681,7 +2728,7 @@ def webhook():
             telefono, mensaje_final = info
             whatsapp_url = f"https://wa.me/34{telefono}?text={quote_plus(mensaje_final)}"
             tel_buttons = crear_botones_telefono(sid, telefono_idx)
-            numeros = extraer_numeros_telefono(obtener_datos_servicio(sid)[0].get("TELEFONOS", ""))
+            numeros = extraer_numeros_telefono(datos_cita(sid)[0].get("TELEFONOS", ""))
             cambiar_numero_btn = boton_cambiar_numero(sid, telefono_idx, len(numeros)) if len(numeros) > 1 else None
 
             kb = {
@@ -2726,7 +2773,7 @@ def webhook():
 
             telefono_idx = WHATSAPP_TEL_STATE.get(chat, {}).get(sid, 0)
             try:
-                datos, _ = obtener_datos_servicio(sid)
+                datos, _ = datos_cita(sid)
                 numeros = extraer_numeros_telefono(datos.get("TELEFONOS", ""))
                 telefono_pref = numeros[telefono_idx] if numeros and telefono_idx < len(numeros) else None
             except Exception:
