@@ -17,3 +17,5 @@ TERCERA TANDA: flechas de citas precargadas; direcciones preparadas al Exportar 
 limite de tiempo por direccion dificil; avance al ordenar.
 
 Corregido: tras Buscar Baremo (u otra pantalla de texto) el siguiente mensaje se tomaba como de la anterior. Los logs muestran cuanto tarda cada accion.
+
+Corregido: con el --preload de Render las conexiones se compartian entre procesos y el bot dejaba de responder. Ademas se ignoran acciones repetidas por Telegram.

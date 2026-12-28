@@ -3,6 +3,7 @@ import time
 import threading
 import logging
 import re
+from collections import deque
 import sys
 import requests
 import sqlite3
@@ -1319,6 +1320,7 @@ CACHE_CITA = {}
 CACHE_CITA_SEGUNDOS = 6 * 3600
 PRECARGA_CITAS = threading.Lock()
 PARAR_PRECARGA = threading.Event()
+UPDATES_VISTOS = deque(maxlen=500)
 
 
 def limpiar_estados(chat):
@@ -2094,6 +2096,26 @@ class HomeServe:
 
 homeserve = HomeServe()
 
+_HEREDADAS = []  # conexiones del proceso padre: no se usan ni se cierran en el hijo
+
+
+def _tras_fork():
+    """Render arranca gunicorn con --preload: el proceso que atiende Telegram es una copia del que
+    cargó la app y no puede compartir sus conexiones (se quedaba colgado sin responder)."""
+    global _PG_POOL, _PG_POOL_LOCK, tg_session
+    _HEREDADAS.extend([_PG_POOL, tg_session, homeserve.session])
+    _PG_POOL, _PG_POOL_LOCK = None, threading.Lock()
+    tg_session = requests.Session()
+    anterior, homeserve.session = homeserve.session, requests.Session()
+    homeserve.session.headers.update(anterior.headers)
+    homeserve.session.cookies.update(anterior.cookies)
+    for prefijo, adaptador in anterior.adapters.items():
+        homeserve.session.mount(prefijo, type(adaptador)(max_retries=adaptador.max_retries))
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_tras_fork)
+
 
 def aceptar_servicio(sid):
     url = f"{BASE_URL}?w3exec=prof_asignacion&servicio={sid}"
@@ -2313,6 +2335,13 @@ def registrar_duracion(respuesta):
 @app.route("/telegram_webhook", methods=["POST"])
 def webhook():
     data = request.json or {}
+
+    update_id = data.get("update_id")
+    if update_id is not None:
+        if update_id in UPDATES_VISTOS:
+            logger.info("↩️ Telegram repitió una acción ya atendida; se ignora")
+            return jsonify(ok=True)
+        UPDATES_VISTOS.append(update_id)
 
     if "message" in data:
         chat = data["message"]["chat"]["id"]
