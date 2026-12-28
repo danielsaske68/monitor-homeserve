@@ -3,6 +3,7 @@ import time
 import threading
 import logging
 import re
+import sys
 import requests
 import sqlite3
 from io import BytesIO
@@ -12,7 +13,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from bs4 import BeautifulSoup
-from flask import Flask, request, jsonify, send_from_directory, send_file, render_template_string
+from flask import Flask, request, jsonify, send_from_directory, send_file, render_template_string, g
 from datetime import datetime, timedelta
 try:
     from zoneinfo import ZoneInfo
@@ -51,8 +52,10 @@ SERVICIOS_CURSO_URL = "https://www.clientes.homeserve.es/cgi-bin/fccgi.exe?w3exe
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
+                    stream=sys.stdout, force=True)
 logger = logging.getLogger("bot")
+logger.info("🚀 Bot arrancando")
 
 app = Flask(__name__)
 
@@ -1315,6 +1318,13 @@ def construir_mensaje_cita(direccion, hora_texto, fecha_texto=None):
 CACHE_CITA = {}
 CACHE_CITA_SEGUNDOS = 6 * 3600
 PRECARGA_CITAS = threading.Lock()
+PARAR_PRECARGA = threading.Event()
+
+
+def limpiar_estados(chat):
+    """Al cambiar de pantalla se deja de esperar el texto de la anterior."""
+    for estado in (BAREMO_STATE, BUSCAR_STATE, SERV_STATE, USER_STATE, AJUSTAR_RUTA_STATE, IMPORTAR_STATE, ORDENAR_STATE):
+        estado.pop(chat, None)
 
 
 def datos_cita(sid):
@@ -1336,13 +1346,17 @@ def precargar_citas(sids):
     def cargar():
         try:
             for sid in pendientes:
+                if PARAR_PRECARGA.is_set():
+                    break
                 try:
                     datos_cita(sid)
                 except Exception as exc:
                     logger.warning("No se pudieron precargar los datos de %s: %s", sid, exc)
+                time.sleep(0.3)
         finally:
             PRECARGA_CITAS.release()
 
+    PARAR_PRECARGA.clear()
     threading.Thread(target=cargar, daemon=True).start()
 
 
@@ -2172,6 +2186,7 @@ def loop():
                 if not en_pausa:
                     en_pausa = True
                     logger.info("🌙 [MONITOR] Pausa nocturna (hora de España) hasta las %02d:00", PAUSA_NOCTURNA_FIN_H)
+                logger.info("🌙 [MONITOR] En pausa nocturna, quedan %s min", int(espera_pausa // 60))
                 time.sleep(min(espera_pausa, 300))
                 continue
             if en_pausa:
@@ -2283,6 +2298,18 @@ threading.Thread(target=loop_caducidad_diaria, daemon=True).start()
 # WEBHOOK
 # =========================================================
 
+@app.before_request
+def marcar_inicio():
+    g.inicio = time.monotonic()
+
+
+@app.after_request
+def registrar_duracion(respuesta):
+    if request.path == "/telegram_webhook":
+        logger.info("⏱️ Respondido en %.1f s", time.monotonic() - g.inicio)
+    return respuesta
+
+
 @app.route("/telegram_webhook", methods=["POST"])
 def webhook():
     data = request.json or {}
@@ -2292,9 +2319,11 @@ def webhook():
         text = data["message"].get("text", "")
         msg_id = data["message"].get("message_id")
 
+        logger.info("💬 Mensaje recibido (%s caracteres)", len(text))
         guardar_usuario(chat)
 
         if text == "/start":
+            limpiar_estados(chat)
             tg_send(chat, "🤖 Bot activo", botones())
             return jsonify(ok=True)
 
@@ -2461,10 +2490,12 @@ def webhook():
         msg_id = cq["message"]["message_id"]
         action = cq["data"]
 
+        logger.info("👉 Botón pulsado: %s", action)
         tg_answer(cq["id"])
         guardar_usuario(chat)
-        IMPORTAR_STATE.pop(chat, None)
-        ORDENAR_STATE.pop(chat, None)
+        limpiar_estados(chat)
+        if not action.startswith("RUTA_"):
+            PARAR_PRECARGA.set()  # HomeServe queda libre para lo que se acaba de pulsar
 
         if action == "LOGIN":
             ok = homeserve.login()

@@ -985,6 +985,14 @@ class RutaHorasYOrdenTests(unittest.TestCase):
         self.assertEqual(self.m.importar_ruta_desde_texto(self.CHAT, "\n".join(res["lineas"])), 2)
         self.assertEqual(self.horas(), {"16000012": 9, "16000011": 10})
 
+    def test_tras_buscar_baremo_lo_pegado_no_se_toma_como_busqueda(self):
+        self.pulsar("SEARCH_BAREMO")
+        self.pulsar("IMPORTAR_RUTA")
+        with patch("main.tg_edit") as edit, patch("main.tg_delete_message"):
+            self.m.app.test_client().post("/telegram_webhook", json={"message": {
+                "message_id": 3, "chat": {"id": self.CHAT}, "text": "16000031|CALLE CUATRO 4"}})
+        self.assertIn("Ruta importada", edit.call_args.args[2])
+
     def test_direccion_ya_localizada_no_se_vuelve_a_buscar(self):
         with patch("route_core.geocodificar_orden", return_value=({"lat": 1.0, "lon": 2.0}, None)) as buscar:
             self.m.localizar_linea("16000021|CALLE TRES 3 46001 - VALENCIA")

@@ -15,3 +15,5 @@ Subir tambien Procfile y requirements.txt.
 
 TERCERA TANDA: flechas de citas precargadas; direcciones preparadas al Exportar y guardadas (tabla nueva "geocache", se crea sola);
 limite de tiempo por direccion dificil; avance al ordenar.
+
+Corregido: tras Buscar Baremo (u otra pantalla de texto) el siguiente mensaje se tomaba como de la anterior. Los logs muestran cuanto tarda cada accion.
